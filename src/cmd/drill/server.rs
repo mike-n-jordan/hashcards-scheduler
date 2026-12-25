@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,7 +45,8 @@ use crate::cmd::drill::post::post_handler;
 use crate::cmd::drill::state::MutableState;
 use crate::cmd::drill::state::ServerState;
 use crate::collection::Collection;
-use crate::db::Database;
+use crate::collection::CollectionOptions;
+use crate::db::Performances;
 use crate::error::Fallible;
 use crate::error::fail;
 use crate::rng::TinyRng;
@@ -67,8 +69,6 @@ use crate::server::katex::katex_mhchem_js_handler;
 use crate::server::resources::common_css_handler;
 use crate::server::resources::favicon_handler;
 use crate::types::card::Card;
-use crate::types::card_hash::CardHash;
-use crate::types::date::Date;
 use crate::types::timestamp::Timestamp;
 
 #[derive(ValueEnum, Clone, Copy, PartialEq)]
@@ -89,7 +89,7 @@ impl Display for AnswerControls {
 }
 
 pub struct ServerConfig {
-    pub directory: Option<String>,
+    pub collection: CollectionOptions,
     pub host: String,
     pub resource_hostname: String,
     pub port: u16,
@@ -108,72 +108,61 @@ pub async fn start_server(config: ServerConfig) -> Fallible<()> {
         db,
         cards,
         macros,
-    } = Collection::new(config.directory.clone())?;
+    } = Collection::new(config.collection.clone())?;
 
-    let today: Date = config.session_started_at.date();
-
-    let db_hashes: HashSet<CardHash> = db.card_hashes()?;
+    let performances = db.performances()?;
     // If a card is in the directory, but not in the DB, it is new. Add it to
     // the database.
     for card in cards.iter() {
-        if !db_hashes.contains(&card.hash()) {
+        if !performances.contains(card.hash()) {
             db.insert_card(card.hash(), config.session_started_at)?;
         }
     }
 
-    // Find cards due today.
-    let due_today: HashSet<CardHash> = db.all_due(today)?;
-    let due_today: Vec<Card> = cards
+    // Keep only the selected decks' learning candidates for subsequent rounds.
+    let learning_cards: Vec<Card> = cards
+        .iter()
+        .filter(|card| card.schedule.has_steps() && config.includes(card))
+        .cloned()
+        .collect();
+    let due = cards
         .into_iter()
-        .filter(|card| due_today.contains(&card.hash()))
-        .collect::<Vec<_>>();
-
-    let due_today: Vec<Card> = filter_deck(&db, due_today, &config)?;
-
-    if due_today.is_empty() {
-        println!("No cards due today.");
+        .filter(|card| {
+            performances
+                .for_card(card)
+                .is_due(config.session_started_at)
+        })
+        .collect();
+    let (cards, cache) = prepare_queue(&performances, due, &config)?;
+    if cards.is_empty() {
+        println!("No cards due right now.");
+        if let Some(at) = next_step(&learning_cards, &performances) {
+            println!(
+                "Next learning step at {}.",
+                at.into_inner().format("%Y-%m-%d %H:%M:%S")
+            );
+        }
         return Ok(());
     }
 
-    // Finally, shuffle the cards.
-    let due_today: Vec<Card> = if config.shuffle {
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        let mut rng = TinyRng::from_seed(seed);
-        shuffle(due_today, &mut rng)
-    } else {
-        due_today
-    };
-
-    // For all cards due today, fetch their performance from the database and store it in the cache.
-    let mut cache = Cache::new();
-    for card in due_today.iter() {
-        let performance = db.get_card_performance(card.hash())?;
-        cache.insert(card.hash(), performance)?;
-    }
-
-    // Create shutdown channel
     let (shutdown_tx, shutdown_rx) = channel();
-
+    let bind = format!("{}:{}", config.host, config.port);
     let state = ServerState {
-        port: config.port,
-        resource_hostname: config.resource_hostname,
         directory,
         macros,
-        total_cards: due_today.len(),
-        session_started_at: config.session_started_at,
+        learning_cards: Arc::new(learning_cards),
         mutable: Arc::new(Mutex::new(MutableState {
+            total_cards: cards.len(),
+            session_started_at: config.session_started_at,
             reveal: false,
             db,
             cache,
-            cards: due_today,
+            cards,
             reviews: Vec::new(),
             finished_at: None,
         })),
         shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
-        answer_controls: config.answer_controls,
+        config: Arc::new(config),
     };
     let app = Router::new();
 
@@ -194,7 +183,6 @@ pub async fn start_server(config: ServerConfig) -> Fallible<()> {
 
     let app = app.fallback(not_found_handler);
     let app = app.with_state(state.clone());
-    let bind = format!("{}:{}", config.host, config.port);
 
     // Start the server with graceful shutdown on Ctrl+C or shutdown button.
     log::debug!("Starting server on {bind}");
@@ -283,15 +271,79 @@ async fn shutdown_signal(shutdown_rx: Receiver<()>) {
     }
 }
 
-fn filter_deck(db: &Database, deck: Vec<Card>, config: &ServerConfig) -> Fallible<Vec<Card>> {
-    // Apply the deck filter.
-    let deck = match &config.deck_filter {
-        Some(filter) => deck
-            .into_iter()
-            .filter(|card| card.deck_name() == filter)
-            .collect(),
-        None => deck,
-    };
+impl ServerConfig {
+    fn includes(&self, card: &Card) -> bool {
+        self.deck_filter
+            .as_ref()
+            .is_none_or(|name| card.deck_name() == name)
+    }
+}
+
+pub(super) fn next_step(cards: &[Card], performances: &Performances) -> Option<Timestamp> {
+    cards
+        .iter()
+        .filter_map(|card| performances.for_card(card).learning_due())
+        .min()
+}
+
+/// Open another saved session for elapsed learning steps only. Check the
+/// server clock and reload progress, even if a stale browser says it's time.
+pub(super) fn continue_learning(
+    state: &ServerState,
+    mutable: &mut MutableState,
+    now: Timestamp,
+) -> Fallible<()> {
+    let performances = mutable.db.performances()?;
+    let due = state
+        .learning_cards
+        .iter()
+        .filter(|card| {
+            performances
+                .for_card(card)
+                .learning_due()
+                .is_some_and(|at| at <= now)
+        })
+        .cloned()
+        .collect();
+    let (cards, cache) = prepare_queue(&performances, due, &state.config)?;
+    if !cards.is_empty() {
+        mutable.total_cards = cards.len();
+        mutable.session_started_at = now;
+        mutable.reveal = false;
+        mutable.cache = cache;
+        mutable.cards = cards;
+        mutable.reviews.clear();
+        mutable.finished_at = None;
+    }
+    Ok(())
+}
+
+fn prepare_queue(
+    performances: &Performances,
+    deck: Vec<Card>,
+    config: &ServerConfig,
+) -> Fallible<(Vec<Card>, Cache)> {
+    let mut deck = filter_deck(performances, deck, config);
+    if config.shuffle {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        deck = shuffle(deck, &mut TinyRng::from_seed(seed));
+    }
+    let mut cache = Cache::new();
+    for card in &deck {
+        cache.insert(card.hash(), performances.for_card(card))?;
+    }
+    Ok((deck, cache))
+}
+
+fn filter_deck(
+    performances: &Performances,
+    mut deck: Vec<Card>,
+    config: &ServerConfig,
+) -> Vec<Card> {
+    deck.retain(|card| config.includes(card));
 
     // Apply the new card limit.
     let deck: Vec<Card> = match config.new_card_limit {
@@ -299,7 +351,7 @@ fn filter_deck(db: &Database, deck: Vec<Card>, config: &ServerConfig) -> Fallibl
             let mut new_count = 0;
             let mut result = Vec::new();
             for card in deck.into_iter() {
-                if db.get_card_performance(card.hash())?.is_new() {
+                if performances.for_card(&card).is_new() {
                     if new_count < limit {
                         result.push(card);
                         new_count += 1;
@@ -320,12 +372,10 @@ fn filter_deck(db: &Database, deck: Vec<Card>, config: &ServerConfig) -> Fallibl
     };
 
     // Apply the card limit.
-    let deck = match config.card_limit {
+    match config.card_limit {
         Some(limit) => deck.into_iter().take(limit).collect(),
         None => deck,
-    };
-
-    Ok(deck)
+    }
 }
 
 fn bury_siblings(deck: Vec<Card>) -> Vec<Card> {
@@ -379,6 +429,7 @@ mod tests {
                     interval_days: 1,
                     due_date: Date::today(),
                     review_count: 1,
+                    learning: Default::default(),
                 })
             },
         )?;
@@ -387,7 +438,7 @@ mod tests {
 
     fn base_config() -> ServerConfig {
         ServerConfig {
-            directory: None,
+            collection: Default::default(),
             host: "127.0.0.1".to_string(),
             resource_hostname: "localhost".to_string(),
             port: 0,
@@ -595,7 +646,7 @@ mod tests {
                 bury_siblings: case.bury_siblings,
                 ..base_config()
             };
-            let result = filter_deck(&db, deck, &config)?;
+            let result = filter_deck(&db.performances()?, deck, &config);
 
             let got: Vec<CardHash> = result.iter().map(|card| card.hash()).collect();
 

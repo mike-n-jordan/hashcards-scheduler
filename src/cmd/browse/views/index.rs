@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,10 +27,11 @@ use percent_encoding::utf8_percent_encode;
 
 use crate::cmd::browse::server::BrowseState;
 use crate::cmd::browse::templates::page_template;
+use crate::db::Performances;
 use crate::error::Fallible;
 use crate::types::card::Card;
 use crate::types::card_hash::CardHash;
-use crate::types::date::Date;
+use crate::types::timestamp::Timestamp;
 
 struct DeckStats {
     deck_name: String,
@@ -58,14 +60,8 @@ pub async fn index_handler(State(state): State<BrowseState>) -> impl IntoRespons
 }
 
 fn index_view(state: BrowseState) -> Fallible<Markup> {
-    let today = Date::today();
-    // Load due dates for all cards in the database.
-    let due_dates: HashMap<CardHash, Option<Date>> = {
-        let db = state.db.lock().unwrap();
-        db.card_due_dates()?
-    };
-    // Compute stats for each deck.
-    let deck_stats: Vec<DeckStats> = compute_deck_stats(&state.cards, due_dates, today);
+    let performances = state.db.lock().unwrap().performances()?;
+    let deck_stats = compute_deck_stats(&state.cards, &performances, Timestamp::now());
     // Group deck stats by the initial character of each deck.
     let groups: Vec<(char, Vec<DeckStats>)> = group_deck_stats(deck_stats);
     // Compute totals.
@@ -90,50 +86,32 @@ fn index_view(state: BrowseState) -> Fallible<Markup> {
 
 fn compute_deck_stats(
     cards: &[Card],
-    due_dates: HashMap<CardHash, Option<Date>>,
-    today: Date,
+    performances: &Performances,
+    now: Timestamp,
 ) -> Vec<DeckStats> {
-    // Build a map from the name of a deck to the set of card hashes in that deck.
-    let mut deck_hashes: HashMap<String, Vec<CardHash>> = HashMap::new();
-    for card in cards.iter() {
-        deck_hashes
+    let mut decks: HashMap<String, Vec<&Card>> = HashMap::new();
+    for card in cards {
+        decks
             .entry(card.deck_name().clone())
             .or_default()
-            .push(card.hash());
+            .push(card);
     }
-
-    // Build a map from deck names to the number of user-visible cards in that
-    // deck. Each basic card counts as one user-visible card. All the cloze
-    // cards of the same family count as one user-visible card.
-    let mut deck_visible: HashMap<String, HashSet<CardHash>> = HashMap::new();
-    for card in cards.iter() {
-        let hash: CardHash = match card.family_hash() {
-            Some(hash) => hash,
-            None => card.hash(),
-        };
-        deck_visible
-            .entry(card.deck_name().clone())
-            .or_default()
-            .insert(hash);
-    }
-
     let mut output: Vec<DeckStats> = Vec::new();
-    for (deck_name, hashes) in deck_hashes.into_iter() {
-        let total: usize = deck_visible.get(&deck_name).map_or(0, HashSet::len);
-        let mut due: usize = 0;
-        let mut new: usize = 0;
-        for h in &hashes {
-            match due_dates.get(h) {
-                // Not in db: never been seen, treat as new.
-                None => new += 1,
-                // In db but never reviewed.
-                Some(None) => new += 1,
-                // Reviewed and due today or earlier.
-                Some(Some(d)) if *d <= today => due += 1,
-                // Reviewed and not yet due.
-                Some(Some(_)) => {}
+    for (deck_name, cards) in decks {
+        // Count a cloze family once for display, but each sibling has its own schedule.
+        let mut visible: HashSet<CardHash> = HashSet::new();
+        let mut due = 0;
+        let mut new = 0;
+        for card in cards {
+            visible.insert(card.family_hash().unwrap_or_else(|| card.hash()));
+            let p = performances.for_card(card);
+            if p.is_new() {
+                new += 1;
+            } else if p.is_due(now) {
+                due += 1;
             }
         }
+        let total = visible.len();
         let deck_stats = DeckStats {
             deck_name,
             total,

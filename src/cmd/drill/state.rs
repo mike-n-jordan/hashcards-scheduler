@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,30 +20,28 @@ use std::sync::Mutex;
 use tokio::sync::oneshot::Sender;
 
 use crate::cmd::drill::cache::Cache;
-use crate::cmd::drill::server::AnswerControls;
+use crate::cmd::drill::server::ServerConfig;
 use crate::db::Database;
 use crate::db::ReviewRecord;
-use crate::fsrs::Difficulty;
 use crate::fsrs::Grade;
-use crate::fsrs::Stability;
 use crate::types::card::Card;
-use crate::types::date::Date;
+use crate::types::performance::Performance;
+use crate::types::performance::ReviewedPerformance;
 use crate::types::timestamp::Timestamp;
 
 #[derive(Clone)]
 pub struct ServerState {
-    pub port: u16,
-    pub resource_hostname: String,
+    pub config: Arc<ServerConfig>,
+    pub learning_cards: Arc<Vec<Card>>,
     pub directory: PathBuf,
     pub macros: Vec<(String, String)>,
-    pub total_cards: usize,
-    pub session_started_at: Timestamp,
     pub mutable: Arc<Mutex<MutableState>>,
     pub shutdown_tx: Arc<Mutex<Option<Sender<()>>>>,
-    pub answer_controls: AnswerControls,
 }
 
 pub struct MutableState {
+    pub total_cards: usize,
+    pub session_started_at: Timestamp,
     pub reveal: bool,
     pub db: Database,
     pub cache: Cache,
@@ -51,33 +50,29 @@ pub struct MutableState {
     pub finished_at: Option<Timestamp>,
 }
 
-#[derive(Clone)]
 pub struct Review {
     pub card: Card,
-    pub reviewed_at: Timestamp,
     pub grade: Grade,
-    pub stability: Stability,
-    pub difficulty: Difficulty,
-    pub interval_raw: f64,
-    pub interval_days: i64,
-    pub due_date: Date,
+    pub before: Performance,
+    pub after: ReviewedPerformance,
 }
 
 impl Review {
     pub fn should_repeat(&self) -> bool {
-        self.grade == Grade::Forgot || self.grade == Grade::Hard
+        self.card.schedule.repeat_immediately(self.grade)
     }
 
-    pub fn into_record(self) -> ReviewRecord {
+    pub fn record(&self) -> ReviewRecord {
         ReviewRecord {
             card_hash: self.card.hash(),
-            reviewed_at: self.reviewed_at,
+            reviewed_at: self.after.last_reviewed_at,
             grade: self.grade,
-            stability: self.stability,
-            difficulty: self.difficulty,
-            interval_raw: self.interval_raw,
-            interval_days: self.interval_days,
-            due_date: self.due_date,
+            stability: self.after.stability,
+            difficulty: self.after.difficulty,
+            interval_raw: self.after.interval_raw,
+            interval_days: self.after.interval_days,
+            due_date: self.after.due_date,
+            learning: self.after.learning,
         }
     }
 }

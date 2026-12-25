@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,10 +14,11 @@
 // limitations under the License.
 
 use crate::collection::Collection;
+use crate::collection::CollectionOptions;
 use crate::error::Fallible;
 
-pub fn check_collection(directory: Option<String>) -> Fallible<()> {
-    let _ = Collection::new(directory)?;
+pub fn check_collection(collection: CollectionOptions) -> Fallible<()> {
+    let _ = Collection::new(collection)?;
     println!("ok");
     Ok(())
 }
@@ -29,13 +31,13 @@ mod tests {
 
     #[test]
     fn test_non_existent_directory() {
-        assert!(check_collection(Some("./derpherp".to_string())).is_err());
+        assert!(check_collection(Some("./derpherp".to_string()).into()).is_err());
     }
 
     #[test]
     fn test_directory() -> Fallible<()> {
         let directory = create_tmp_copy_of_test_directory()?;
-        assert!(check_collection(Some(directory)).is_ok());
+        assert!(check_collection(Some(directory).into()).is_ok());
         Ok(())
     }
 }

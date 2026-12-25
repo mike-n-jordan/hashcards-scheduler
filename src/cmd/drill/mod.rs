@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,6 +36,8 @@ mod tests {
     use crate::cmd::drill::server::AnswerControls;
     use crate::cmd::drill::server::ServerConfig;
     use crate::cmd::drill::server::start_server;
+    use crate::collection::Collection;
+    use crate::collection::CollectionOptions;
     use crate::error::Fallible;
     use crate::helper::create_tmp_copy_of_test_directory;
     use crate::types::timestamp::Timestamp;
@@ -48,7 +51,7 @@ mod tests {
         let port = pick_unused_port().unwrap();
         let session_started_at = Timestamp::now();
         let config = ServerConfig {
-            directory: Some("./derpherp".to_string()),
+            collection: Some("./derpherp".to_string()).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,
@@ -75,7 +78,7 @@ mod tests {
         let session_started_at = Timestamp::now();
         let dir = dir.canonicalize().unwrap().display().to_string();
         let config = ServerConfig {
-            directory: Some(dir),
+            collection: Some(dir).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,
@@ -97,7 +100,7 @@ mod tests {
         let directory = create_tmp_copy_of_test_directory()?;
         let session_started_at = Timestamp::now();
         let config = ServerConfig {
-            directory: Some(directory),
+            collection: Some(directory).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,
@@ -197,6 +200,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_drill_saves_only_graded_cards_and_rejects_early_continue() -> Fallible<()> {
+        let dir = tempdir()?;
+        write(
+            dir.path().join("Daily.md"),
+            "Q: cue\nA: action\n\nC: Other [cue]",
+        )?;
+        write(dir.path().join("Other.md"), "Q: prompt\nA: response")?;
+        let collection = CollectionOptions {
+            directory: Some(dir.path().display().to_string()),
+            habit_deck: Some("Daily".into()),
+        };
+        let port = pick_unused_port().unwrap();
+        let config = ServerConfig {
+            collection: collection.clone(),
+            host: TEST_HOST.to_string(),
+            resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
+            port,
+            session_started_at: Timestamp::now(),
+            card_limit: None,
+            new_card_limit: None,
+            deck_filter: Some("Daily".into()),
+            shuffle: false,
+            answer_controls: AnswerControls::Binary,
+            bury_siblings: true,
+        };
+        let task = spawn(start_server(config));
+        wait_for_server(TEST_HOST, port).await?;
+        let client = reqwest::Client::new();
+        let url = format!("http://{TEST_HOST}:{port}/");
+        let post = |action: &'static str| client.post(&url).form(&[("action", action)]).send();
+        let reveal = post("Reveal").await?.text().await?;
+        assert!(reveal.contains("Forgot, 1 min") && reveal.contains("Good, 5 min"));
+        assert!(!reveal.contains("id=\"easy\""));
+        let next = post("Forgot").await?.text().await?;
+        assert!(next.contains("Daily") && !next.contains("Session Completed"));
+        let coll = Collection::new(collection.clone())?;
+        assert!(coll.db.get_all_sessions()?.is_empty());
+        post("Undo").await?;
+        assert_eq!(post("Reveal").await?.text().await?, reveal);
+        post("Good").await?;
+        let end = post("End").await?.text().await?;
+        assert!(end.contains("Next learning step"));
+        assert!(
+            post("Continue")
+                .await?
+                .text()
+                .await?
+                .contains("Session Completed")
+        );
+        post("End").await?;
+        let reopened = Collection::new(collection)?;
+        let sessions = reopened.db.get_all_sessions()?;
+        assert_eq!(sessions.len(), 1);
+        let reviews = reopened
+            .db
+            .get_reviews_for_session(sessions[0].session_id)?;
+        assert_eq!(reviews.len(), 1);
+        let record = &reviews[0].data;
+        assert_eq!(record.learning.index(), Some(1));
+        let at = record.learning.due_at().unwrap();
+        assert_eq!(
+            (at.into_inner() - record.reviewed_at.into_inner()).num_seconds(),
+            300
+        );
+        let snapshot = reopened.db.performances()?;
+        for card in &reopened.cards {
+            let p = snapshot.for_card(card);
+            if card.hash() == record.card_hash {
+                assert_eq!(card.deck_name(), "Daily");
+                assert!(!p.is_due(record.reviewed_at));
+                assert!(p.is_due(at));
+            } else {
+                assert!(p.is_new());
+            }
+        }
+        let shutdown = post("Shutdown").await?;
+        assert_eq!(shutdown.status(), StatusCode::OK);
+        assert!(shutdown.text().await?.contains("Server stopped"));
+        task.await.unwrap()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_final_save_can_be_retried_without_regrading() -> Fallible<()> {
+        let dir = tempdir()?;
+        write(dir.path().join("Daily.md"), "Q: cue\nA: action")?;
+        let collection = CollectionOptions {
+            directory: Some(dir.path().display().to_string()),
+            habit_deck: Some("Daily".into()),
+        };
+        let port = pick_unused_port().unwrap();
+        let config = ServerConfig {
+            collection: collection.clone(),
+            host: TEST_HOST.to_string(),
+            resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
+            port,
+            session_started_at: Timestamp::now(),
+            card_limit: None,
+            new_card_limit: None,
+            deck_filter: None,
+            shuffle: false,
+            answer_controls: AnswerControls::Full,
+            bury_siblings: false,
+        };
+        let task = spawn(start_server(config));
+        wait_for_server(TEST_HOST, port).await?;
+        let db = rusqlite::Connection::open(dir.path().join("hashcards.db"))?;
+        db.execute_batch(
+            "CREATE TRIGGER stop_save BEFORE INSERT ON reviews
+             BEGIN SELECT RAISE(FAIL, 'test failure'); END;",
+        )?;
+        let client = reqwest::Client::new();
+        let url = format!("http://{TEST_HOST}:{port}/");
+        let post = |action: &'static str| client.post(&url).form(&[("action", action)]).send();
+        post("Reveal").await?;
+        let failed = post("Good").await?;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(failed.text().await?.contains("Retry save"));
+        assert!(
+            client
+                .get(&url)
+                .send()
+                .await?
+                .text()
+                .await?
+                .contains("Retry save")
+        );
+        assert!(
+            Collection::new(collection.clone())?
+                .db
+                .get_all_sessions()?
+                .is_empty()
+        );
+        db.execute_batch("DROP TRIGGER stop_save;")?;
+        assert!(
+            post("End")
+                .await?
+                .text()
+                .await?
+                .contains("Next learning step")
+        );
+        let reopened = Collection::new(collection)?;
+        let sessions = reopened.db.get_all_sessions()?;
+        assert_eq!(sessions.len(), 1);
+        let reviews = reopened
+            .db
+            .get_reviews_for_session(sessions[0].session_id)?;
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].data.learning.index(), Some(1));
+        post("Shutdown").await?;
+        task.await.unwrap()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_resource_hostname_rewrites_image_urls() -> Fallible<()> {
         let port = pick_unused_port().unwrap();
         let directory = create_tmp_copy_of_test_directory()?;
@@ -207,7 +365,7 @@ mod tests {
         let session_started_at = Timestamp::now();
         let resource_hostname = "host.containers.internal";
         let config = ServerConfig {
-            directory: Some(directory),
+            collection: Some(directory).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: resource_hostname.to_string(),
             port,
@@ -238,7 +396,7 @@ mod tests {
         let directory = create_tmp_copy_of_test_directory()?;
         let session_started_at = Timestamp::now();
         let config = ServerConfig {
-            directory: Some(directory),
+            collection: Some(directory).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,
@@ -288,7 +446,7 @@ mod tests {
         let directory = create_tmp_copy_of_test_directory()?;
         let session_started_at = Timestamp::now();
         let config = ServerConfig {
-            directory: Some(directory),
+            collection: Some(directory).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,
@@ -320,7 +478,7 @@ mod tests {
         let directory = create_tmp_copy_of_test_directory()?;
         let session_started_at = Timestamp::now();
         let config = ServerConfig {
-            directory: Some(directory),
+            collection: Some(directory).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,
@@ -352,7 +510,7 @@ mod tests {
         let directory = create_tmp_copy_of_test_directory()?;
         let session_started_at = Timestamp::now();
         let config = ServerConfig {
-            directory: Some(directory),
+            collection: Some(directory).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,
@@ -402,7 +560,7 @@ mod tests {
         let directory = create_tmp_copy_of_test_directory()?;
         let session_started_at = Timestamp::now();
         let config = ServerConfig {
-            directory: Some(directory),
+            collection: Some(directory).into(),
             host: TEST_HOST.to_string(),
             resource_hostname: TEST_RESOURCE_HOSTNAME.to_string(),
             port,

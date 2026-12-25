@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,7 +48,8 @@ mod tests {
     use super::*;
     use crate::types::card::Card;
     use crate::types::card::CardContent;
-    use crate::types::date::Date;
+    use crate::types::performance::Performance;
+    use crate::types::performance::update_performance;
     use crate::types::timestamp::Timestamp;
 
     fn make_card(question: &str) -> Card {
@@ -62,13 +64,9 @@ mod tests {
     fn make_review(card: Card, grade: Grade) -> Review {
         Review {
             card,
-            reviewed_at: Timestamp::now(),
             grade,
-            stability: 1.0,
-            difficulty: 1.0,
-            interval_raw: 0.0,
-            interval_days: 0,
-            due_date: Date::today(),
+            before: Performance::New,
+            after: update_performance(Performance::New, grade, Timestamp::now()),
         }
     }
 

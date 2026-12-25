@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,6 +15,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use maud::Markup;
 use maud::PreEscaped;
@@ -27,6 +29,7 @@ use crate::markdown::markdown_to_html_inline;
 use crate::types::aliases::DeckName;
 use crate::types::card_hash::CardHash;
 use crate::types::card_hash::Hasher;
+use crate::types::schedule::Schedule;
 
 const CLOZE_TAG_BYTES: &[u8] = b"CLOZE_DELETION";
 const CLOZE_TAG: &str = "CLOZE_DELETION";
@@ -35,6 +38,8 @@ const CLOZE_TAG: &str = "CLOZE_DELETION";
 pub struct Card {
     /// The name of the deck this card belongs to.
     deck_name: DeckName,
+    /// Shared by the deck. Scheduling never contributes to card identity.
+    pub schedule: Arc<Schedule>,
     /// The absolute path of the file this card was parsed from.
     file_path: PathBuf,
     /// The line number range that contains the card.
@@ -78,6 +83,7 @@ impl Card {
         let hash = content.hash();
         Self {
             deck_name,
+            schedule: Arc::default(),
             file_path,
             content,
             range,

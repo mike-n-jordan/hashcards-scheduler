@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,19 +17,22 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
+use rusqlite::Params;
+use rusqlite::Row;
 use rusqlite::Transaction;
 use rusqlite::config::DbConfig;
 use rusqlite::params;
 
 use crate::error::Fallible;
 use crate::error::fail;
-use crate::fsrs::Difficulty;
 use crate::fsrs::Grade;
-use crate::fsrs::Stability;
+use crate::types::card::Card;
 use crate::types::card_hash::CardHash;
 use crate::types::date::Date;
 use crate::types::performance::Performance;
 use crate::types::performance::ReviewedPerformance;
+use crate::types::schedule::Learning;
 use crate::types::timestamp::Timestamp;
 
 pub struct Database {
@@ -44,6 +48,7 @@ pub struct ReviewRecord {
     pub interval_raw: f64,
     pub interval_days: i64,
     pub due_date: Date,
+    pub learning: Learning,
 }
 
 pub struct SessionRow {
@@ -55,6 +60,55 @@ pub struct SessionRow {
 pub struct ReviewRow {
     pub review_id: i64,
     pub data: ReviewRecord,
+}
+
+/// A single snapshot for drill, due and browse. A card may have been added
+/// to the Markdown collection since the last session.
+pub struct Performances(HashMap<CardHash, Performance>);
+
+impl Performances {
+    pub fn for_card(&self, card: &Card) -> Performance {
+        let saved = self
+            .0
+            .get(&card.hash())
+            .copied()
+            .unwrap_or(Performance::New);
+        card.schedule.effective(saved)
+    }
+
+    pub fn contains(&self, hash: CardHash) -> bool {
+        self.0.contains_key(&hash)
+    }
+}
+
+fn read_learning(row: &Row) -> rusqlite::Result<Learning> {
+    let present: Option<i64> = row.get("learning_id")?;
+    let index: Option<u32> = row.get("step_index")?;
+    Ok(match (present, index) {
+        (None, _) => Learning::Unscheduled,
+        (Some(_), None) => Learning::Graduated,
+        (Some(_), Some(index)) => Learning::Step {
+            index: index as usize,
+            due_at: row.get("due_at")?,
+        },
+    })
+}
+
+fn read_performance(row: &Row) -> rusqlite::Result<Performance> {
+    let last_reviewed_at: Option<Timestamp> = row.get("last_reviewed_at")?;
+    match last_reviewed_at {
+        None => Ok(Performance::New),
+        Some(last_reviewed_at) => Ok(Performance::Reviewed(ReviewedPerformance {
+            last_reviewed_at,
+            stability: row.get("stability")?,
+            difficulty: row.get("difficulty")?,
+            interval_raw: row.get("interval_raw")?,
+            interval_days: row.get("interval_days")?,
+            due_date: row.get("due_date")?,
+            review_count: row.get::<_, u32>("review_count")? as usize,
+            learning: read_learning(row)?,
+        })),
+    }
 }
 
 impl Database {
@@ -100,93 +154,38 @@ impl Database {
         Ok(card_hashes)
     }
 
-    /// Find the hashes of:
-    ///
-    /// 1. Cards due on or before the given date, and
-    /// 2. New cards.
-    pub fn all_due(&self, today: Date) -> Fallible<HashSet<CardHash>> {
-        let mut due = HashSet::new();
-        let sql = "select card_hash, due_date from cards;";
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query(params![])?;
-        while let Some(row) = rows.next()? {
-            let hash: CardHash = row.get(0)?;
-            let due_date: Option<Date> = row.get(1)?;
-            match due_date {
-                None => {
-                    // Never reviewed, so it's due.
-                    due.insert(hash);
-                }
-                Some(due_date) => {
-                    if due_date <= today {
-                        due.insert(hash);
-                    }
-                }
-            }
-        }
-        Ok(due)
-    }
-
-    /// Find the hashes of the cards due on exactly the given date.
-    pub fn due_on(&self, date: Date) -> Fallible<HashSet<CardHash>> {
-        let mut due = HashSet::new();
-        let sql = "select card_hash from cards where due_date = ?1;";
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query(params![date])?;
-        while let Some(row) = rows.next()? {
-            let hash: CardHash = row.get(0)?;
-            due.insert(hash);
-        }
-        Ok(due)
-    }
-
-    /// Get a card's performance information.
-    pub fn get_card_performance_opt(&self, card_hash: CardHash) -> Fallible<Option<Performance>> {
-        let sql = "select last_reviewed_at, stability, difficulty, interval_raw, interval_days, due_date, review_count from cards where card_hash = ?;";
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![card_hash], |row| {
-            let last_reviewed_at: Option<Timestamp> = row.get(0)?;
-            let stability: Option<Stability> = row.get(1)?;
-            let difficulty: Option<Difficulty> = row.get(2)?;
-            let interval_raw: Option<f64> = row.get(3)?;
-            let interval_days: Option<i64> = row.get(4)?;
-            let due_date: Option<Date> = row.get(5)?;
-            let review_count: i32 = row.get(6)?;
-            if let (
-                Some(last_reviewed_at),
-                Some(stability),
-                Some(difficulty),
-                Some(interval_raw),
-                Some(interval_days),
-                Some(due_date),
-            ) = (
-                last_reviewed_at,
-                stability,
-                difficulty,
-                interval_raw,
-                interval_days,
-                due_date,
-            ) {
-                Ok(Performance::Reviewed(ReviewedPerformance {
-                    last_reviewed_at,
-                    stability,
-                    difficulty,
-                    interval_raw,
-                    interval_days,
-                    due_date,
-                    review_count: review_count as usize,
-                }))
-            } else {
-                Ok(Performance::New)
-            }
-        })?;
-        if let Some(row) = rows.into_iter().next() {
-            Ok(Some(row?))
+    // Keep read-only operations on existing 0.5.0 collections free of migrations.
+    fn card_query(&self) -> Fallible<&'static str> {
+        if self.conn.table_exists(None, "learning_reviews")? {
+            Ok(
+                "select c.*, l.review_id as learning_id, l.step_index, l.due_at
+                from cards c left join learning_reviews l on l.review_id = (
+                    select max(r.review_id) from reviews r
+                    where r.card_hash = c.card_hash and r.reviewed_at = c.last_reviewed_at
+                )",
+            )
         } else {
-            Ok(None)
+            Ok("select c.*, null as learning_id, null as step_index, null as due_at from cards c")
         }
     }
 
+    pub fn performances(&self) -> Fallible<Performances> {
+        let mut stmt = self.conn.prepare(self.card_query()?)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get("card_hash")?, read_performance(row)?))
+        })?;
+        Ok(Performances(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
+    pub fn get_card_performance_opt(&self, card_hash: CardHash) -> Fallible<Option<Performance>> {
+        let sql = format!("{} where c.card_hash = ?", self.card_query()?);
+        Ok(self
+            .conn
+            .query_row(&sql, [card_hash], read_performance)
+            .optional()?)
+    }
+
+    #[cfg(test)]
     /// Get a card's performance information. If the card does not exist,
     /// returns an error.
     pub fn get_card_performance(&self, card_hash: CardHash) -> Fallible<Performance> {
@@ -198,7 +197,8 @@ impl Database {
         }
     }
 
-    /// Update a card's performance information.
+    #[cfg(test)]
+    /// Seed test data without inserting a review.
     ///
     /// If no card with the given hash exists, returns an error.
     pub fn update_card_performance(
@@ -244,7 +244,8 @@ impl Database {
         Ok(())
     }
 
-    /// Save a session.
+    /// Save history, step timing and the card snapshot in one transaction.
+    /// Only graded cards change, including when ending a session early.
     pub fn save_session(
         &mut self,
         started_at: Timestamp,
@@ -254,6 +255,9 @@ impl Database {
         let tx = self.conn.transaction()?;
         let sql = "insert into sessions (started_at, ended_at) values (?, ?) returning session_id;";
         let session_id: i64 = tx.query_row(sql, params![started_at, ended_at], |row| row.get(0))?;
+        if reviews.iter().any(|r| r.learning != Learning::Unscheduled) {
+            tx.execute_batch(include_str!("learning.sql"))?;
+        }
         for review in reviews {
             let sql = "insert into reviews (session_id, card_hash, reviewed_at, grade, stability, difficulty, interval_raw, interval_days, due_date) values (?, ?, ?, ?, ?, ?, ?, ?, ?);";
             tx.execute(
@@ -268,6 +272,25 @@ impl Database {
                     review.interval_raw,
                     review.interval_days as i32,
                     review.due_date
+                ],
+            )?;
+            if review.learning != Learning::Unscheduled {
+                tx.execute(
+                    "insert into learning_reviews (review_id, step_index, due_at) values (?, ?, ?)",
+                    params![
+                        tx.last_insert_rowid(),
+                        review.learning.index().map(|i| i as i64),
+                        review.learning.due_at()
+                    ],
+                )?;
+            }
+            tx.execute(
+                "update cards set last_reviewed_at = ?, stability = ?, difficulty = ?,
+                    interval_raw = ?, interval_days = ?, due_date = ?, review_count = review_count + 1
+                 where card_hash = ?",
+                params![
+                    review.reviewed_at, review.stability, review.difficulty, review.interval_raw,
+                    review.interval_days, review.due_date, review.card_hash,
                 ],
             )?;
         }
@@ -293,20 +316,6 @@ impl Database {
         let sql = "select count(*) from cards where card_hash = ?;";
         let count: i64 = self.conn.query_row(sql, [card_hash], |row| row.get(0))?;
         Ok(count > 0)
-    }
-
-    /// Construct a map from the hash of each card to its due date.
-    pub fn card_due_dates(&self) -> Fallible<HashMap<CardHash, Option<Date>>> {
-        let sql = "select card_hash, due_date from cards;";
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        let mut map = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let hash: CardHash = row.get(0)?;
-            let due_date: Option<Date> = row.get(1)?;
-            map.insert(hash, due_date);
-        }
-        Ok(map)
     }
 
     /// Count the number of reviews performed in the given date.
@@ -359,57 +368,40 @@ impl Database {
         Ok(sessions)
     }
 
-    /// Get the list of all reviews for a given card, ordered from least to
-    /// most recent.
     pub fn get_reviews_for_card(&self, card_hash: CardHash) -> Fallible<Vec<ReviewRow>> {
-        let sql = "select review_id, card_hash, reviewed_at, grade, stability, difficulty, interval_raw, interval_days, due_date from reviews where card_hash = ? order by reviewed_at asc;";
-        let mut stmt = self.conn.prepare(sql)?;
-        let review_iter = stmt.query_map(params![card_hash], |row| {
-            Ok(ReviewRow {
-                review_id: row.get(0)?,
-                data: ReviewRecord {
-                    card_hash: row.get(1)?,
-                    reviewed_at: row.get(2)?,
-                    grade: row.get(3)?,
-                    stability: row.get(4)?,
-                    difficulty: row.get(5)?,
-                    interval_raw: row.get(6)?,
-                    interval_days: row.get(7)?,
-                    due_date: row.get(8)?,
-                },
-            })
-        })?;
-        let mut reviews = Vec::new();
-        for review in review_iter {
-            reviews.push(review?);
-        }
-        Ok(reviews)
+        self.reviews("r.card_hash = ?", [card_hash])
     }
 
-    /// Get the list of all reviews for a given session.
     pub fn get_reviews_for_session(&self, session_id: i64) -> Fallible<Vec<ReviewRow>> {
-        let sql = "select review_id, card_hash, reviewed_at, grade, stability, difficulty, interval_raw, interval_days, due_date from reviews where session_id = ? order by reviewed_at;";
-        let mut stmt = self.conn.prepare(sql)?;
-        let review_iter = stmt.query_map(params![session_id], |row| {
+        self.reviews("r.session_id = ?", [session_id])
+    }
+
+    fn reviews(&self, filter: &'static str, params: impl Params) -> Fallible<Vec<ReviewRow>> {
+        let query = if self.conn.table_exists(None, "learning_reviews")? {
+            "select r.*, l.review_id as learning_id, l.step_index, l.due_at
+             from reviews r left join learning_reviews l on l.review_id = r.review_id"
+        } else {
+            "select r.*, null as learning_id, null as step_index, null as due_at from reviews r"
+        };
+        let sql = format!("{query} where {filter} order by r.reviewed_at, r.review_id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params, |row| {
             Ok(ReviewRow {
-                review_id: row.get(0)?,
+                review_id: row.get("review_id")?,
                 data: ReviewRecord {
-                    card_hash: row.get(1)?,
-                    reviewed_at: row.get(2)?,
-                    grade: row.get(3)?,
-                    stability: row.get(4)?,
-                    difficulty: row.get(5)?,
-                    interval_raw: row.get(6)?,
-                    interval_days: row.get(7)?,
-                    due_date: row.get(8)?,
+                    card_hash: row.get("card_hash")?,
+                    reviewed_at: row.get("reviewed_at")?,
+                    grade: row.get("grade")?,
+                    stability: row.get("stability")?,
+                    difficulty: row.get("difficulty")?,
+                    interval_raw: row.get("interval_raw")?,
+                    interval_days: row.get("interval_days")?,
+                    due_date: row.get("due_date")?,
+                    learning: read_learning(row)?,
                 },
             })
         })?;
-        let mut reviews = Vec::new();
-        for review in review_iter {
-            reviews.push(review?);
-        }
-        Ok(reviews)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -424,6 +416,114 @@ mod tests {
     use super::*;
     use crate::fsrs::Grade;
     use crate::types::performance::ReviewedPerformance;
+
+    fn make_record(card_hash: CardHash, at: Timestamp, learning: Learning) -> ReviewRecord {
+        let due_date = learning.due_at().unwrap_or(at).date();
+        ReviewRecord {
+            card_hash,
+            reviewed_at: at,
+            grade: Grade::Good,
+            stability: 3.17,
+            difficulty: 5.28,
+            interval_raw: 3.17,
+            interval_days: (due_date.into_inner() - at.date().into_inner()).num_days(),
+            due_date,
+            learning,
+        }
+    }
+
+    #[test]
+    fn learning_is_optional_and_survives_reopen_graduation_and_deletion() -> Fallible<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hashcards.db").display().to_string();
+        let card = CardHash::hash_bytes(b"one");
+        let at = Timestamp::try_from("2026-01-01T23:59:00.001".to_string())?;
+        let due_at = Timestamp::new(at.into_inner() + chrono::Duration::minutes(5));
+        let step = Learning::Step { index: 1, due_at };
+        let mut db = Database::new(&path)?;
+        db.insert_card(card, at)?;
+        let before = Timestamp::new(at.into_inner() - chrono::Duration::days(1));
+        db.save_session(
+            before,
+            before,
+            vec![make_record(card, before, Learning::Unscheduled)],
+        )?;
+        assert!(!db.conn.table_exists(None, "learning_reviews")?);
+        db.save_session(at, at, vec![make_record(card, at, step)])?;
+        drop(db);
+
+        let mut db = Database::new(&path)?;
+        let p = db.get_card_performance(card)?;
+        assert_eq!(p, db.performances()?.0[&card]);
+        assert_eq!(p.learning_due(), Some(due_at));
+        assert!(!p.is_due(at));
+        assert!(p.is_due(due_at));
+        db.save_session(
+            due_at,
+            due_at,
+            vec![make_record(card, due_at, Learning::Graduated)],
+        )?;
+        drop(db);
+
+        let mut db = Database::new(&path)?;
+        let Performance::Reviewed(p) = db.get_card_performance(card)? else {
+            panic!()
+        };
+        assert_eq!(p.review_count, 3);
+        assert_eq!(p.learning, Learning::Graduated);
+        let history = db.get_reviews_for_card(card)?;
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].data.learning, Learning::Unscheduled);
+        assert_eq!(history[1].data.learning, step);
+        assert_eq!(history[2].data.learning, Learning::Graduated);
+        assert_eq!(db.get_reviews_for_session(2)?[0].data.learning, step);
+        db.delete_cards(&[card])?;
+        let remaining: i64 =
+            db.conn
+                .query_row("select count(*) from learning_reviews", [], |r| r.get(0))?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn later_stock_review_does_not_inherit_a_stale_timer() -> Fallible<()> {
+        let mut db = Database::new(":memory:")?;
+        let hash = CardHash::hash_bytes(b"one");
+        let at = Timestamp::now();
+        db.insert_card(hash, at)?;
+        let due_at = Timestamp::new(at.into_inner() + chrono::Duration::minutes(5));
+        let step = Learning::Step { index: 1, due_at };
+        db.save_session(at, at, vec![make_record(hash, at, step)])?;
+        let after = Timestamp::new(at.into_inner() + chrono::Duration::minutes(1));
+        db.save_session(
+            after,
+            after,
+            vec![make_record(hash, after, Learning::Unscheduled)],
+        )?;
+        assert_eq!(db.get_card_performance(hash)?.learning_due(), None);
+        assert_eq!(db.get_reviews_for_card(hash)?[0].data.learning, step);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_session_rolls_back_reviews_timers_and_card_progress() -> Fallible<()> {
+        let mut db = Database::new(":memory:")?;
+        let at = Timestamp::now();
+        let valid = CardHash::hash_bytes(b"valid");
+        let missing = CardHash::hash_bytes(b"missing");
+        db.insert_card(valid, at)?;
+        let step = Learning::Step {
+            index: 0,
+            due_at: at,
+        };
+        let reviews = vec![make_record(valid, at, step), make_record(missing, at, step)];
+        assert!(db.save_session(at, at, reviews).is_err());
+        assert_eq!(db.get_card_performance(valid)?, Performance::New);
+        assert!(db.get_all_sessions()?.is_empty());
+        assert!(db.get_reviews_for_card(valid)?.is_empty());
+        assert!(!db.conn.table_exists(None, "learning_reviews")?);
+        Ok(())
+    }
 
     #[test]
     fn test_probe_schema_exists() -> Fallible<()> {
@@ -446,8 +546,7 @@ mod tests {
         assert!(hashes.contains(&card_hash));
         let performance = db.get_card_performance(card_hash)?;
         assert_eq!(performance, Performance::New);
-        let due_today = db.all_due(now.date())?;
-        assert!(due_today.contains(&card_hash));
+        assert!(db.performances()?.0[&card_hash].is_due(now));
         Ok(())
     }
 
@@ -481,12 +580,12 @@ mod tests {
             interval_days: 1,
             due_date: now.date(),
             review_count: 1,
+            learning: Default::default(),
         });
         db.update_card_performance(card_hash, performance)?;
         let fetched_performance = db.get_card_performance(card_hash)?;
         assert_eq!(fetched_performance, performance);
-        let due_today = db.all_due(now.date())?;
-        assert!(due_today.contains(&card_hash));
+        assert!(db.performances()?.0[&card_hash].is_due(now));
         Ok(())
     }
 
@@ -508,6 +607,7 @@ mod tests {
             interval_days: 3,
             due_date: now.date(),
             review_count: 1,
+            learning: Default::default(),
         };
         let forgotten = crate::types::performance::update_performance(
             Performance::Reviewed(previous),
@@ -518,9 +618,10 @@ mod tests {
 
         assert_eq!(forgotten.interval_days, 0);
         assert_eq!(forgotten.due_date, now.date());
-        assert!(db.all_due(now.date())?.contains(&card_hash));
-        let tomorrow = Date::new(now.date().into_inner() + chrono::Duration::days(1));
-        assert!(db.all_due(tomorrow)?.contains(&card_hash));
+        let perf = db.performances()?.0[&card_hash];
+        assert!(perf.is_due(now));
+        let tomorrow = Timestamp::new(now.into_inner() + chrono::Duration::days(1));
+        assert!(perf.is_due(tomorrow));
         Ok(())
     }
 
@@ -552,7 +653,8 @@ mod tests {
         Ok(())
     }
 
-    /// Save a session.
+    /// Save history, step timing and the card snapshot in one transaction.
+    /// Only graded cards change, including when ending a session early.
     #[test]
     fn test_save_session() -> Fallible<()> {
         let mut db = Database::new(":memory:")?;
@@ -568,6 +670,7 @@ mod tests {
             interval_raw: 1.0,
             interval_days: 1,
             due_date: now.date(),
+            learning: Default::default(),
         };
         db.save_session(now, now, vec![review])?;
 
@@ -610,6 +713,7 @@ mod tests {
             interval_raw: 0.0,
             interval_days: 0,
             due_date: ts.date(),
+            learning: Default::default(),
         };
         db.save_session(day1, day1, vec![mk(card_a, day1), mk(card_b, day1)])?;
         db.save_session(day2, day2, vec![mk(card_a, day2)])?;
@@ -641,6 +745,7 @@ mod tests {
             interval_raw: 0.0,
             interval_days: 0,
             due_date: ts.date(),
+            learning: Default::default(),
         };
         db.save_session(day1, day1, vec![mk(day1)])?;
         db.save_session(day2_a, day2_b, vec![mk(day2_a), mk(day2_b)])?;

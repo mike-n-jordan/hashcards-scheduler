@@ -1,5 +1,22 @@
+<!-- Modified in the Hashcards Scheduler fork for per-deck scheduling. -->
 <changelog>
     <unreleased>
+        <added>
+            <change author="mike-n-jordan">
+                Add per-deck interval limits, learning steps, graduating and Easy intervals, and an FSRS interval modifier. Use --habit-deck for a daily rehearsal preset.
+            </change>
+            <change author="mike-n-jordan">
+                Preview delays during a drill, continue when a step is due, and see scheduled times in the browser and JSON export.
+            </change>
+        </added>
+        <fixed>
+            <change author="mike-n-jordan">
+                Save grades and progress together, preserve earlier grades on undo, and allow retrying a failed save.
+            </change>
+            <change author="mike-n-jordan">
+                Include new cards in the due count before the first drill and show confirmation when shutting down a finished session.
+            </change>
+        </fixed>
         <changed>
             <change author="eudoxia0">
                 Update dependencies.

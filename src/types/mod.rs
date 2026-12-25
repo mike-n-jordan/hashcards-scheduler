@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,4 +18,5 @@ pub mod card;
 pub mod card_hash;
 pub mod date;
 pub mod performance;
+pub mod schedule;
 pub mod timestamp;

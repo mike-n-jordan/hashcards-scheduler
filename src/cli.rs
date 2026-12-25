@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,18 +32,19 @@ use crate::cmd::orphans::delete_orphans;
 use crate::cmd::orphans::list_orphans;
 use crate::cmd::stats::StatsFormat;
 use crate::cmd::stats::print_stats;
+use crate::collection::CollectionOptions;
 use crate::error::Fallible;
 use crate::types::timestamp::Timestamp;
 use crate::utils::wait_for_server;
 
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), "+scheduler.1"), about, long_about = None)]
 enum Command {
     /// Drill cards through a web interface.
     Drill {
-        /// Path to the collection directory. By default, the current working directory is used.
-        directory: Option<String>,
-        /// Maximum number of cards to drill in a session. By default, all cards due today are drilled.
+        #[command(flatten)]
+        collection: CollectionOptions,
+        /// Maximum number of cards to drill in a session. By default, all cards due now are drilled.
         #[arg(long)]
         card_limit: Option<usize>,
         /// Maximum number of new cards to drill in a session.
@@ -72,8 +74,8 @@ enum Command {
     },
     /// Browse a flashcard collection through a web interface.
     Browse {
-        /// Path to the collection directory. By default, the current working directory is used.
-        directory: Option<String>,
+        #[command(flatten)]
+        collection: CollectionOptions,
         /// The host address to bind to. Default is 127.0.0.1.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -87,18 +89,18 @@ enum Command {
         #[arg(long)]
         open_browser: Option<bool>,
     },
-    /// Print which decks have cards due on a given date.
+    /// Count cards due now or scheduled for a specific date.
     Due {
-        /// Path to the collection directory. By default, the current working directory is used.
-        directory: Option<String>,
+        #[command(flatten)]
+        collection: CollectionOptions,
         /// Date to check: 'today' (default), 'tomorrow', or YYYY-MM-DD.
         #[arg(default_value = "today")]
         date: String,
     },
     /// Check the integrity of a collection.
     Check {
-        /// Path to the collection directory. By default, the current working directory is used.
-        directory: Option<String>,
+        #[command(flatten)]
+        collection: CollectionOptions,
     },
     /// Print collection statistics.
     Stats {
@@ -115,8 +117,8 @@ enum Command {
     },
     /// Export a collection.
     Export {
-        /// Path to the collection directory. By default, the current working directory is used.
-        directory: Option<String>,
+        #[command(flatten)]
+        collection: CollectionOptions,
         /// Optional path to the output file. By default, the output is printed to stdout.
         #[arg(long)]
         output: Option<String>,
@@ -141,7 +143,7 @@ pub async fn entrypoint() -> Fallible<()> {
     let cli: Command = Command::parse();
     match cli {
         Command::Drill {
-            directory,
+            collection,
             card_limit,
             new_card_limit,
             host,
@@ -168,7 +170,7 @@ pub async fn entrypoint() -> Fallible<()> {
                 });
             }
             let config = ServerConfig {
-                directory,
+                collection,
                 host,
                 resource_hostname,
                 port,
@@ -183,7 +185,7 @@ pub async fn entrypoint() -> Fallible<()> {
             start_server(config).await
         }
         Command::Browse {
-            directory,
+            collection,
             host,
             resource_hostname,
             port,
@@ -205,20 +207,20 @@ pub async fn entrypoint() -> Fallible<()> {
                 });
             };
             let config = BrowseServerConfig {
-                directory,
+                collection,
                 host,
                 resource_hostname,
                 port,
             };
             start_browse_server(config).await
         }
-        Command::Due { directory, date } => print_due(directory, parse_date_arg(&date)?),
-        Command::Check { directory } => check_collection(directory),
+        Command::Due { collection, date } => print_due(collection, parse_date_arg(&date)?),
+        Command::Check { collection } => check_collection(collection),
         Command::Stats { directory, format } => print_stats(directory, format),
         Command::Orphans { command } => match command {
             OrphanCommand::List { directory } => list_orphans(directory),
             OrphanCommand::Delete { directory } => delete_orphans(directory),
         },
-        Command::Export { directory, output } => export_collection(directory, output),
+        Command::Export { collection, output } => export_collection(collection, output),
     }
 }

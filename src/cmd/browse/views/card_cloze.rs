@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -72,6 +73,7 @@ fn card_cloze_view(state: BrowseState, family_hash: String) -> Fallible<Markup> 
         let performance = {
             let db = state.db.lock().unwrap();
             db.get_card_performance_opt(card.hash())?
+                .map(|p| card.schedule.effective(p))
         };
         let reviews = {
             let db = state.db.lock().unwrap();

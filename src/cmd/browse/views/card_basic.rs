@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,6 +36,8 @@ use crate::types::card::Card;
 use crate::types::card_hash::CardHash;
 use crate::types::date::Date;
 use crate::types::performance::Performance;
+use crate::types::schedule::Learning;
+use crate::types::timestamp::Timestamp;
 
 pub async fn card_basic_handler(
     State(state): State<BrowseState>,
@@ -67,6 +70,7 @@ fn card_basic_view(state: BrowseState, card_hash: String) -> Fallible<Markup> {
     let performance = {
         let db = state.db.lock().unwrap();
         db.get_card_performance_opt(card_hash)?
+            .map(|p| card.schedule.effective(p))
     };
     let reviews = {
         let db = state.db.lock().unwrap();
@@ -165,7 +169,13 @@ pub fn render_performance_rows(performance: Option<Performance>) -> Markup {
             html! {
                 tr {
                     th { "Status" }
-                    td { "Reviewed" }
+                    td {
+                        @if let Some(index) = p.learning.index() {
+                            "Learning step " (index + 1)
+                        } @else {
+                            "Reviewed"
+                        }
+                    }
                 }
                 tr {
                     th { "Predicted recall" }
@@ -173,7 +183,7 @@ pub fn render_performance_rows(performance: Option<Performance>) -> Markup {
                 }
                 tr {
                     th { "Due date" }
-                    td { (p.due_date) }
+                    td { (due_label(p.due_date, p.learning)) }
                 }
                 tr {
                     th { "Stability" }
@@ -185,7 +195,7 @@ pub fn render_performance_rows(performance: Option<Performance>) -> Markup {
                 }
                 tr {
                     th { "Interval" }
-                    td { (format!("{} days", p.interval_days)) }
+                    td { (interval_label(p.last_reviewed_at, p.interval_days, p.learning)) }
                 }
                 tr {
                     th { "Review count" }
@@ -193,6 +203,24 @@ pub fn render_performance_rows(performance: Option<Performance>) -> Markup {
                 }
             }
         }
+    }
+}
+
+fn due_label(date: Date, learning: Learning) -> String {
+    match learning.due_at() {
+        Some(at) => at.into_inner().format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => date.to_string(),
+    }
+}
+
+fn interval_label(last: Timestamp, days: i64, learning: Learning) -> String {
+    match learning.due_at() {
+        Some(at) => format!(
+            "{} min",
+            (at.into_inner() - last.into_inner()).num_minutes()
+        ),
+        None if days == 1 => "1 day".to_string(),
+        None => format!("{days} days"),
     }
 }
 
@@ -239,8 +267,8 @@ pub fn render_history(title: &str, reviews: &[ReviewRow]) -> Markup {
                             td .cell-grade { (render_grade_badge(review.data.grade)) }
                             td { (format!("{:.2}", review.data.stability)) }
                             td { (render_difficulty(review.data.difficulty)) }
-                            td { (format!("{} days", review.data.interval_days)) }
-                            td { (review.data.due_date) }
+                            td { (interval_label(review.data.reviewed_at, review.data.interval_days, review.data.learning)) }
+                            td { (due_label(review.data.due_date, review.data.learning)) }
                         }
                     }
                 }

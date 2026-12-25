@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +18,8 @@ use std::fs::read_to_string;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use clap::Args;
+
 use crate::db::Database;
 use crate::error::ErrorReport;
 use crate::error::Fallible;
@@ -24,6 +27,24 @@ use crate::error::fail;
 use crate::media::validate::validate_media_files;
 use crate::parser::parse_deck;
 use crate::types::card::Card;
+
+#[derive(Args, Clone, Default)]
+pub struct CollectionOptions {
+    /// Path to the collection directory. Defaults to the current directory.
+    pub directory: Option<String>,
+    /// Use the daily habit schedule for one named deck without editing its files.
+    #[arg(long, value_name = "NAME")]
+    pub habit_deck: Option<String>,
+}
+
+impl From<Option<String>> for CollectionOptions {
+    fn from(directory: Option<String>) -> Self {
+        Self {
+            directory,
+            habit_deck: None,
+        }
+    }
+}
 
 pub struct Collection {
     pub directory: PathBuf,
@@ -33,7 +54,11 @@ pub struct Collection {
 }
 
 impl Collection {
-    pub fn new(directory: Option<String>) -> Fallible<Self> {
+    pub fn new(options: impl Into<CollectionOptions>) -> Fallible<Self> {
+        let CollectionOptions {
+            directory,
+            habit_deck,
+        } = options.into();
         let directory: PathBuf = match directory {
             Some(dir) => PathBuf::from(dir),
             None => current_dir()?,
@@ -74,7 +99,7 @@ impl Collection {
         let cards: Vec<Card> = {
             log::debug!("Loading deck...");
             let start = Instant::now();
-            let cards = parse_deck(&directory)?;
+            let cards = parse_deck(&directory, habit_deck.as_deref())?;
             let end = Instant::now();
             let duration = end.duration_since(start).as_millis();
             log::debug!("Deck loaded in {duration}ms.");

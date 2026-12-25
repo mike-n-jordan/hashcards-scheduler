@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,26 +13,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fs::read_to_string;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use walkdir::WalkDir;
 
 use crate::error::ErrorReport;
 use crate::error::Fallible;
+use crate::error::fail;
 use crate::types::aliases::DeckName;
 use crate::types::card::Card;
 use crate::types::card::CardContent;
+use crate::types::schedule::Schedule;
 
 /// Metadata that can be specified at the top of a deck file.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct DeckMetadata {
     name: Option<String>,
+    #[serde(flatten)]
+    schedule: Schedule,
 }
 
 /// Extract TOML frontmatter from markdown text.
@@ -45,7 +52,7 @@ fn extract_frontmatter(text: &str) -> Fallible<(DeckMetadata, &str)> {
     // Check if the file starts with frontmatter delimiter
     match lines.peek() {
         Some((_, line)) if line.trim() == "---" => {}
-        _ => return Ok((DeckMetadata { name: None }, text)),
+        _ => return Ok((DeckMetadata::default(), text)),
     };
     lines.next(); // consume the opening delimiter
 
@@ -68,6 +75,7 @@ fn extract_frontmatter(text: &str) -> Fallible<(DeckMetadata, &str)> {
     let frontmatter_str = frontmatter_lines.join("\n");
     let metadata: DeckMetadata = toml::from_str(&frontmatter_str)
         .map_err(|e| ErrorReport::new(format!("Failed to parse TOML frontmatter: {}", e)))?;
+    metadata.schedule.validate()?;
 
     // Find byte offset where content starts (line after closing delimiter)
     // We do this by finding the position of the closing delimiter line in the original text
@@ -95,8 +103,9 @@ fn extract_frontmatter(text: &str) -> Fallible<(DeckMetadata, &str)> {
 }
 
 /// Parses all Markdown files in the given directory.
-pub fn parse_deck(directory: &PathBuf) -> Fallible<Vec<Card>> {
+pub fn parse_deck(directory: &PathBuf, habit_deck: Option<&str>) -> Fallible<Vec<Card>> {
     let mut all_cards = Vec::new();
+    let mut schedules: HashMap<DeckName, Arc<Schedule>> = HashMap::new();
     for entry in WalkDir::new(directory) {
         let entry = entry?;
         let path = entry.path();
@@ -104,7 +113,8 @@ pub fn parse_deck(directory: &PathBuf) -> Fallible<Vec<Card>> {
             let text = read_to_string(path)?;
 
             // Extract frontmatter and get custom deck name if specified
-            let (metadata, content) = extract_frontmatter(&text)?;
+            let (metadata, content) = extract_frontmatter(&text)
+                .map_err(|e| ErrorReport::new(format!("{}: {e}", path.display())))?;
 
             let deck_name: DeckName = metadata.name.unwrap_or_else(|| {
                 path.file_stem()
@@ -113,6 +123,18 @@ pub fn parse_deck(directory: &PathBuf) -> Fallible<Vec<Card>> {
                     .to_string()
             });
 
+            if metadata.schedule != Schedule::default() {
+                if let Some(other) = schedules.get(&deck_name) {
+                    if **other != metadata.schedule {
+                        return fail(format!(
+                            "Conflicting schedules for deck '{deck_name}' in {}. Set the schedule in one file or use identical settings.",
+                            path.display()
+                        ));
+                    }
+                } else {
+                    schedules.insert(deck_name.clone(), Arc::new(metadata.schedule));
+                }
+            }
             let parser = Parser::new(deck_name, path.to_path_buf());
             let cards: Vec<Card> = parser.parse(content)?;
 
@@ -128,11 +150,41 @@ pub fn parse_deck(directory: &PathBuf) -> Fallible<Vec<Card>> {
         }
     }
 
+    if let Some(name) = habit_deck {
+        if !all_cards.iter().any(|card| card.deck_name() == name) {
+            return fail(format!("No deck named '{name}' for --habit-deck"));
+        }
+        let preset = Schedule::habits();
+        if schedules.get(name).is_some_and(|s| **s != preset) {
+            return fail(format!(
+                "Deck '{name}' already has a custom schedule. Omit --habit-deck to use its settings."
+            ));
+        }
+        schedules.insert(name.to_owned(), Arc::new(preset));
+    }
+
+    // Files with the same deck name share settings regardless of walk order.
+    for card in &mut all_cards {
+        if let Some(schedule) = schedules.get(card.deck_name()) {
+            card.schedule = Arc::clone(schedule);
+        }
+    }
+
     // Cards are sorted by their hash to make subsequent code more
     // deterministic.
     all_cards.sort_by_key(|c| c.hash());
 
-    // Remove duplicates.
+    // Identical content shares a single history. Do not silently pick one
+    // of two different schedules based on filesystem iteration order.
+    for pair in all_cards.windows(2) {
+        if pair[0].hash() == pair[1].hash() && pair[0].schedule != pair[1].schedule {
+            return fail(format!(
+                "Identical cards in {} and {} have different schedules",
+                pair[0].file_path().display(),
+                pair[1].file_path().display()
+            ));
+        }
+    }
     all_cards.dedup_by_key(|c| c.hash());
 
     Ok(all_cards)
@@ -1218,7 +1270,7 @@ mod tests {
     #[test]
     fn test_parse_deck() -> Fallible<()> {
         let directory = PathBuf::from("./test");
-        let deck = parse_deck(&directory);
+        let deck = parse_deck(&directory, None);
 
         assert!(deck.is_ok());
         let cards = deck?;
@@ -1255,7 +1307,7 @@ mod tests {
         let file2 = directory.join("file2.md");
         std::fs::write(&file1, "Q: foo\nA: bar").expect("Failed to write test file");
         std::fs::write(&file2, "Q: foo\nA: bar").expect("Failed to write test file");
-        let deck = parse_deck(&directory)?;
+        let deck = parse_deck(&directory, None)?;
 
         assert_eq!(deck.len(), 1);
         Ok(())
@@ -1313,6 +1365,106 @@ mod tests {
                 assert_eq!(text, "The string `\\alpha` renders as $\\alpha$.");
             }
             _ => panic!("Expected cloze card."),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deck_settings_are_shared_across_files_and_do_not_change_hashes() -> Fallible<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_path_buf();
+        let a = root.join("A.md");
+        let b = root.join("B.md");
+        let content = "Q: cue\nA: action";
+        std::fs::write(&a, format!("---\nname = \"Shared\"\n---\n{content}"))?;
+        std::fs::write(&b, "---\nname = \"Shared\"\n---\nC: A [second] prompt")?;
+        std::fs::write(root.join("Other.md"), "Q: word\nA: definition")?;
+        let original = parse_deck(&root, None)?;
+        let header = "---\nname = \"Shared\"\nmaximum_interval_days = 1\nlearning_steps_minutes = [1,5,10,40,120,360,1440]\ngraduating_interval_days = 1\neasy_interval_days = 1\ninterval_modifier = 0.9\n---\n";
+        std::fs::write(&a, format!("{header}{content}"))?;
+        let scheduled = parse_deck(&root, None)?;
+        assert_eq!(scheduled.len(), 3);
+        for (old, new) in original.iter().zip(&scheduled) {
+            assert_eq!(old.hash(), new.hash());
+            assert_eq!(new.schedule.has_steps(), new.deck_name() == "Shared");
+        }
+        std::fs::write(&b, format!("{header}C: A [second] prompt"))?;
+        assert_eq!(parse_deck(&root, None)?.len(), 3);
+        std::fs::write(
+            &b,
+            "---\nname = \"Shared\"\nmaximum_interval_days = 7\n---\nC: A [second] prompt",
+        )?;
+        let error = parse_deck(&root, None).err().unwrap().to_string();
+        assert!(error.contains("Conflicting schedules for deck 'Shared'"));
+        Ok(())
+    }
+
+    #[test]
+    fn habit_preset_is_explicit_scoped_and_equivalent_to_frontmatter() -> Fallible<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_path_buf();
+        let card = "Q: cue\nA: action";
+        std::fs::write(root.join("Focus.md"), card)?;
+        std::fs::write(root.join("Other.md"), "Q: word\nA: translation")?;
+        let original = parse_deck(&root, None)?;
+        assert!(original.iter().all(|c| !c.schedule.has_steps()));
+        let preset = parse_deck(&root, Some("Focus"))?;
+        for c in &preset {
+            assert_eq!(c.schedule.has_steps(), c.deck_name() == "Focus");
+        }
+        assert!(parse_deck(&root, Some("Missing")).is_err());
+        let header = "---\nmaximum_interval_days = 1\nlearning_steps_minutes = [1,5,10,40,120,360,1440]\ngraduating_interval_days = 1\neasy_interval_days = 1\ninterval_modifier = 0.9\n---\n";
+        std::fs::write(root.join("Focus.md"), format!("{header}{card}"))?;
+        for (c, with_header) in preset.iter().zip(parse_deck(&root, None)?) {
+            assert_eq!(c.hash(), with_header.hash());
+            assert_eq!(c.schedule, with_header.schedule);
+        }
+        std::fs::write(
+            root.join("Focus.md"),
+            format!("---\nmaximum_interval_days = 7\n---\n{card}"),
+        )?;
+        assert!(parse_deck(&root, Some("Focus")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_schedules_for_the_same_content_are_rejected() -> Fallible<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("Once.md"), "Q: cue\nA: action")?;
+        std::fs::write(
+            root.join("Daily.md"),
+            "---\nmaximum_interval_days = 1\n---\nQ: cue\nA: action",
+        )?;
+        let error = parse_deck(&root, None).err().unwrap().to_string();
+        assert!(error.contains("Once.md") && error.contains("Daily.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_schedule_reports_the_file() -> Fallible<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_path_buf();
+        for setting in [
+            "maximum_interval_days = 0",
+            "maximum_interval_days = -2",
+            "maximum_interval_days = 999999999",
+            "graduating_interval_days = 0",
+            "easy_interval_days = 0",
+            "interval_modifier = 0.0",
+            "interval_modifier = nan",
+            "interval_modifier = inf",
+            "learning_steps_minutes = [1,0,10]",
+            "learning_steps_minutes = [1,-2]",
+            "learning_steps_minutes = [1.5]",
+        ] {
+            std::fs::write(
+                root.join("Broken.md"),
+                format!("---\n{setting}\n---\nQ: test\nA: test"),
+            )?;
+            let result = parse_deck(&root, None);
+            assert!(result.is_err(), "accepted {setting}");
+            assert!(result.err().unwrap().to_string().contains("Broken.md"));
         }
         Ok(())
     }
@@ -1458,7 +1610,7 @@ A: Genetic material."#,
         )
         .expect("Failed to write test file");
 
-        let deck = parse_deck(&directory)?;
+        let deck = parse_deck(&directory, None)?;
 
         // Both cards should have the custom deck name "Cell Biology"
         assert_eq!(deck.len(), 2);

@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +18,7 @@ use std::fs::write;
 use serde::Serialize;
 
 use crate::collection::Collection;
+use crate::collection::CollectionOptions;
 use crate::db::ReviewRow;
 use crate::db::SessionRow;
 use crate::error::Fallible;
@@ -29,12 +31,11 @@ use crate::types::card::CardContent;
 use crate::types::card_hash::CardHash;
 use crate::types::date::Date;
 use crate::types::performance::Performance;
-use crate::types::performance::ReviewedPerformance;
 use crate::types::timestamp::Timestamp;
 
 /// Export a collection to JSON.
-pub fn export_collection(directory: Option<String>, output: Option<String>) -> Fallible<()> {
-    let coll: Collection = Collection::new(directory)?;
+pub fn export_collection(collection: CollectionOptions, output: Option<String>) -> Fallible<()> {
+    let coll: Collection = Collection::new(collection)?;
     let export: Export = get_export(coll)?;
     let json = serde_json::to_string_pretty(&export)?;
     match output {
@@ -93,6 +94,10 @@ struct PerformanceExport {
     interval_raw: Interval,
     interval_days: i64,
     due_date: Date,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    learning_step: Option<usize>,
     review_count: usize,
 }
 
@@ -117,6 +122,10 @@ struct ReviewExport {
     interval_raw: Interval,
     interval_days: i64,
     due_date: Date,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    learning_step: Option<usize>,
 }
 
 fn get_export(coll: Collection) -> Fallible<Export> {
@@ -127,8 +136,9 @@ fn get_export(coll: Collection) -> Fallible<Export> {
 
 fn get_card_export(coll: &Collection) -> Fallible<Vec<CardExport>> {
     let mut cards: Vec<CardExport> = Vec::new();
+    let performances = coll.db.performances()?;
     for card in coll.cards.iter() {
-        let p = coll.db.get_card_performance_opt(card.hash())?;
+        let p = performances.for_card(card);
         let ce = CardExport {
             hash: card.hash(),
             family_hash: card.family_hash(),
@@ -156,30 +166,21 @@ fn get_card_export(coll: &Collection) -> Fallible<Vec<CardExport>> {
     Ok(cards)
 }
 
-fn export_performance(p: Option<Performance>) -> Option<PerformanceExport> {
-    match p {
-        Some(p) => match p {
-            Performance::New => None,
-            Performance::Reviewed(ReviewedPerformance {
-                last_reviewed_at,
-                stability,
-                difficulty,
-                interval_raw,
-                interval_days,
-                due_date,
-                review_count,
-            }) => Some(PerformanceExport {
-                last_reviewed_at,
-                stability,
-                difficulty,
-                interval_raw,
-                interval_days,
-                due_date,
-                review_count,
-            }),
-        },
-        None => None,
-    }
+fn export_performance(p: Performance) -> Option<PerformanceExport> {
+    let Performance::Reviewed(p) = p else {
+        return None;
+    };
+    Some(PerformanceExport {
+        last_reviewed_at: p.last_reviewed_at,
+        stability: p.stability,
+        difficulty: p.difficulty,
+        interval_raw: p.interval_raw,
+        interval_days: p.interval_days,
+        due_date: p.due_date,
+        due_at: p.learning.due_at(),
+        learning_step: p.learning.index().map(|i| i + 1),
+        review_count: p.review_count,
+    })
 }
 
 fn get_session_export(coll: &Collection) -> Fallible<Vec<SessionExport>> {
@@ -218,6 +219,8 @@ fn export_review(review: ReviewRow) -> ReviewExport {
         interval_raw: review.data.interval_raw,
         interval_days: review.data.interval_days,
         due_date: review.data.due_date,
+        due_at: review.data.learning.due_at(),
+        learning_step: review.data.learning.index().map(|i| i + 1),
     }
 }
 
@@ -230,12 +233,13 @@ mod tests {
     use crate::helper::create_tmp_copy_of_test_directory;
     use crate::helper::create_tmp_directory;
     use crate::parser::parse_deck;
+    use crate::types::performance::ReviewedPerformance;
 
     #[test]
     fn test_full_export() -> Fallible<()> {
         let dir = create_tmp_copy_of_test_directory()?;
         let mut coll = Collection::new(Some(dir.clone()))?;
-        let deck = parse_deck(&PathBuf::from(dir.clone()))?;
+        let deck = parse_deck(&PathBuf::from(dir.clone()), None)?;
         let now = Timestamp::now();
         let mut reviews = Vec::new();
         for card in deck {
@@ -248,6 +252,7 @@ mod tests {
                 interval_days: 1,
                 due_date: now.date(),
                 review_count: 1,
+                learning: Default::default(),
             });
             coll.db.update_card_performance(card.hash(), performance)?;
             let review = ReviewRecord {
@@ -259,15 +264,16 @@ mod tests {
                 interval_raw: 1.0,
                 interval_days: 1,
                 due_date: now.date(),
+                learning: Default::default(),
             };
             reviews.push(review);
         }
         coll.db.save_session(now, now, reviews)?;
         // Export.
-        export_collection(Some(dir.clone()), None)?;
+        export_collection(Some(dir.clone()).into(), None)?;
         let tmp = create_tmp_directory()?;
         let output = tmp.join("export.json").display().to_string();
-        export_collection(Some(dir), Some(output))?;
+        export_collection(Some(dir).into(), Some(output))?;
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,3 +70,27 @@ document.addEventListener("keydown", function (event) {
     }
   }
 });
+
+// The delay comes from the drill server. This works even if the client's
+// timezone differs. The server checks the due time again on submission.
+const nextRound = document.querySelector("button[data-wait-ms]");
+if (nextRound) {
+  const readyAt = Date.now() + Number(nextRound.dataset.waitMs);
+  const update = () => {
+    const seconds = Math.ceil((readyAt - Date.now()) / 1000);
+    nextRound.disabled = seconds > 0;
+    if (seconds <= 0) {
+      document.getElementById("learning-status").textContent =
+        "Learning cards are ready";
+      nextRound.textContent = "Continue learning";
+      return;
+    }
+    const minutes = Math.floor(seconds / 60);
+    const rest = String(seconds % 60).padStart(2, "0");
+    nextRound.textContent = minutes < 60
+      ? "Continue in " + minutes + ":" + rest
+      : "Continue learning";
+    window.setTimeout(update, Math.min(60000, Math.max(1000, (seconds - 3600) * 1000)));
+  };
+  update();
+}

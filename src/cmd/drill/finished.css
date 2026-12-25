@@ -1,3 +1,5 @@
+/* Modified in the Hashcards Scheduler fork for per-deck scheduling. */
+
 .finished {
     h1 {
         text-align: center;
@@ -186,5 +188,50 @@
             --heatmap-empty: #1f1f1f;
             --heatmap-border: #333;
         }
+    }
+}
+
+.learning-next {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    margin: -20px 0 32px;
+    padding: 18px;
+    background: light-dark(#eff6f0, #203b33);
+    border: 1px solid light-dark(#b6d2c0, #48685d);
+    border-radius: 10px;
+    font: 16px/1.5 var(--font-sans);
+
+    time {
+        display: block;
+        font-variant-numeric: tabular-nums;
+    }
+
+    button {
+        min-width: 11em;
+        padding: 10px 16px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        font: inherit;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: white;
+        background: #13613f;
+        cursor: pointer;
+    }
+
+    button:disabled {
+        border-color: currentColor;
+        background: transparent;
+        color: inherit;
+        cursor: default;
+    }
+}
+
+@media (prefers-color-scheme: dark) {
+    .learning-next {
+        color-scheme: dark;
     }
 }

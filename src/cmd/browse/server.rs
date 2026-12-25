@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,6 +34,7 @@ use crate::cmd::browse::views::card_cloze::card_cloze_handler;
 use crate::cmd::browse::views::deck::deck_handler;
 use crate::cmd::browse::views::index::index_handler;
 use crate::collection::Collection;
+use crate::collection::CollectionOptions;
 use crate::db::Database;
 use crate::error::Fallible;
 use crate::server::constants::CACHE_CONTROL_IMMUTABLE;
@@ -57,7 +59,7 @@ use crate::types::card::Card;
 /// Server configuration.
 pub struct BrowseServerConfig {
     /// The collection directory.
-    pub directory: Option<String>,
+    pub collection: CollectionOptions,
     /// Interface to bind to.
     pub host: String,
     /// Hostname to serve resources on.
@@ -92,7 +94,7 @@ pub async fn start_browse_server(config: BrowseServerConfig) -> Fallible<()> {
         db,
         cards,
         macros,
-    } = Collection::new(config.directory)?;
+    } = Collection::new(config.collection)?;
     // Construct app state.
     let cards: Arc<Vec<Card>> = Arc::new(cards);
     let db: Arc<Mutex<Database>> = Arc::new(Mutex::new(db));

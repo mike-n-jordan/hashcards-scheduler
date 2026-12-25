@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,7 +37,7 @@ impl Cache {
         }
     }
 
-    /// Insert's a card performance information. If the hash is already in
+    /// Insert a card's performance information. If the hash is already in
     /// the cache, returns an error.
     pub fn insert(&mut self, card_hash: CardHash, performance: Performance) -> Fallible<()> {
         match self.changes.get(&card_hash) {
@@ -57,7 +58,7 @@ impl Cache {
         }
     }
 
-    /// Update's a card's performance information. If the hash is not in the
+    /// Update a card's performance information. If the hash is not in the
     /// cache, returns an error.
     pub fn update(&mut self, card_hash: CardHash, performance: Performance) -> Fallible<()> {
         match self.changes.get_mut(&card_hash) {
@@ -67,10 +68,6 @@ impl Cache {
             }
             None => fail(format!("Card with hash {card_hash} not found in cache")),
         }
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&CardHash, &Performance)> {
-        self.changes.iter()
     }
 }
 
@@ -118,6 +115,7 @@ mod tests {
                 interval_days,
                 due_date,
                 review_count,
+                learning: Default::default(),
             }),
         )?;
         let retrieved = cache.get(card_hash)?;
@@ -173,6 +171,7 @@ mod tests {
             interval_days,
             due_date,
             review_count,
+            learning: Default::default(),
         });
         let res = cache.update(card_hash, reviewed);
         assert!(res.is_err());
@@ -180,16 +179,21 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_iter() -> Fallible<()> {
+    fn test_restore_earlier_learning_step() -> Fallible<()> {
+        use crate::fsrs::Grade;
+        use crate::types::schedule::Schedule;
+
         let mut cache = Cache::new();
         let card_hash = CardHash::hash_bytes(b"a");
-        let performance = Performance::New;
-        cache.insert(card_hash, performance)?;
-        let mut iter = cache.iter();
-        let (key, value) = iter.next().unwrap();
-        assert_eq!(*key, card_hash);
-        assert!(value.is_new());
-        assert!(iter.next().is_none());
+        let schedule = Schedule::habits();
+        let initial = schedule.review(Performance::New, Grade::Forgot, Timestamp::now());
+        let previous = Performance::Reviewed(initial);
+        cache.insert(card_hash, previous)?;
+        let next = schedule.review(previous, Grade::Good, previous.learning_due().unwrap());
+        cache.update(card_hash, Performance::Reviewed(next))?;
+        assert_ne!(cache.get(card_hash)?, previous);
+        cache.update(card_hash, previous)?;
+        assert_eq!(cache.get(card_hash)?, previous);
         Ok(())
     }
 }

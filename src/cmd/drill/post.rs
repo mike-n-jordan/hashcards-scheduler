@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,20 +15,27 @@
 
 use axum::Form;
 use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::Html;
+use axum::response::IntoResponse;
 use axum::response::Redirect;
+use axum::response::Response;
+use maud::DOCTYPE;
+use maud::html;
 use serde::Deserialize;
 
+use crate::cmd::drill::get::retry_save;
+use crate::cmd::drill::server::continue_learning;
 use crate::cmd::drill::state::MutableState;
 use crate::cmd::drill::state::Review;
 use crate::cmd::drill::state::ServerState;
+use crate::cmd::drill::template::page_template;
 use crate::db::ReviewRecord;
 use crate::error::Fallible;
 use crate::fsrs::Grade;
 use crate::types::card::Card;
 use crate::types::card_hash::CardHash;
 use crate::types::performance::Performance;
-use crate::types::performance::ReviewedPerformance;
-use crate::types::performance::update_performance;
 use crate::types::timestamp::Timestamp;
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +47,7 @@ enum Action {
     Hard,
     Good,
     Easy,
+    Continue,
     Shutdown,
 }
 
@@ -62,27 +71,34 @@ pub struct FormData {
 pub async fn post_handler(
     State(state): State<ServerState>,
     Form(form): Form<FormData>,
-) -> Redirect {
-    match action_handler(state, form.action).await {
-        Ok(_) => {}
+) -> Response {
+    match action_handler(state, form.action) {
+        Ok(response) => response,
         Err(e) => {
-            log::error!("error: {e}");
+            log::error!("{e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update the drill. Check the terminal and return to the session.",
+            )
+                .into_response()
         }
     }
-    Redirect::to("/")
 }
 
-async fn action_handler(state: ServerState, action: Action) -> Fallible<()> {
+fn action_handler(state: ServerState, action: Action) -> Fallible<Response> {
     let mut mutable = state.mutable.lock().unwrap();
+    // A resubmitted form must not grade or save the completed session twice.
+    if mutable.finished_at.is_some() && !matches!(action, Action::Continue | Action::Shutdown) {
+        return Ok(Redirect::to("/").into_response());
+    }
     match action {
         Action::Reveal => {
-            if !mutable.reveal {
+            if !mutable.reveal && !mutable.cards.is_empty() {
                 mutable.reveal = true;
             }
         }
         Action::Undo => {
-            if !mutable.reviews.is_empty() {
-                let last_review: Review = mutable.reviews.pop().unwrap();
+            if let Some(last_review) = mutable.reviews.pop() {
                 if last_review.should_repeat() {
                     // Remove the card from the back of the queue.
                     mutable.cards.pop();
@@ -90,16 +106,18 @@ async fn action_handler(state: ServerState, action: Action) -> Fallible<()> {
                 let card: Card = last_review.card;
                 let hash: CardHash = card.hash();
                 mutable.cards.insert(0, card);
-                // Restore the performance cache to the value in the database
-                // if it exists.
-                let performance = mutable.db.get_card_performance(hash)?;
-                mutable.cache.update(hash, performance)?;
-                mutable.finished_at = None;
+                // There may already have been an earlier grade for this card.
+                mutable.cache.update(hash, last_review.before)?;
                 mutable.reveal = false;
             }
         }
         Action::End => {
-            finish_session(&mut mutable, &state)?;
+            return Ok(finish_session(&mut mutable));
+        }
+        Action::Continue => {
+            if mutable.finished_at.is_some() {
+                continue_learning(&state, &mut mutable, Timestamp::now())?;
+            }
         }
         Action::Shutdown => {
             // Only allow shutdown if session is finished
@@ -113,62 +131,70 @@ async fn action_handler(state: ServerState, action: Action) -> Fallible<()> {
                 if let Some(tx) = shutdown_tx.take() {
                     let _ = tx.send(());
                 }
+                // A redirect or an external stylesheet would need a new connection.
+                let page = html! {
+                    (DOCTYPE)
+                    html lang="en" {
+                        head {
+                            meta charset="utf-8";
+                            meta name="viewport" content="width=device-width, initial-scale=1";
+                            title { "Hashcards — Server stopped" }
+                            style { "html { color-scheme: light dark } body { margin: 15vh auto; padding: 1rem; text-align: center; font: 1.1rem system-ui, sans-serif }" }
+                        }
+                        body {
+                            h1 { "Server stopped" }
+                            p { "Your session is saved. You can close this tab." }
+                        }
+                    }
+                };
+                return Ok(Html(page.into_string()).into_response());
             }
         }
         Action::Forgot | Action::Hard | Action::Good | Action::Easy => {
-            if mutable.reveal {
+            if mutable.reveal && !mutable.cards.is_empty() {
                 let reviewed_at: Timestamp = Timestamp::now();
                 let card: Card = mutable.cards.remove(0);
                 let hash: CardHash = card.hash();
                 let grade: Grade = action.grade();
-                let performance: Performance = mutable.cache.get(hash)?;
-                let performance: ReviewedPerformance =
-                    update_performance(performance, grade, reviewed_at);
+                let before = mutable.cache.get(hash)?;
+                let after = card.schedule.review(before, grade, reviewed_at);
                 let review = Review {
-                    card: card.clone(),
-                    reviewed_at,
+                    card,
                     grade,
-                    stability: performance.stability,
-                    difficulty: performance.difficulty,
-                    interval_raw: performance.interval_raw,
-                    interval_days: performance.interval_days,
-                    due_date: performance.due_date,
+                    before,
+                    after,
                 };
-
-                mutable
-                    .cache
-                    .update(hash, Performance::Reviewed(performance))?;
+                mutable.cache.update(hash, Performance::Reviewed(after))?;
                 if review.should_repeat() {
-                    mutable.cards.push(card.clone());
+                    mutable.cards.push(review.card.clone());
                 }
                 mutable.reviews.push(review);
                 mutable.reveal = false;
 
                 // Was this the last card?
                 if mutable.cards.is_empty() {
-                    finish_session(&mut mutable, &state)?;
+                    return Ok(finish_session(&mut mutable));
                 }
             }
         }
     }
-    Ok(())
+    Ok(Redirect::to("/").into_response())
 }
 
-fn finish_session(mutable: &mut MutableState, state: &ServerState) -> Fallible<()> {
+fn finish_session(mutable: &mut MutableState) -> Response {
     log::debug!("Session completed");
     let session_ended_at = Timestamp::now();
-    let reviews: Vec<Review> = mutable.reviews.clone();
-    let reviews: Vec<ReviewRecord> = reviews.into_iter().map(Review::into_record).collect();
-    mutable
+    let reviews: Vec<ReviewRecord> = mutable.reviews.iter().map(Review::record).collect();
+    if let Err(e) = mutable
         .db
-        .save_session(state.session_started_at, session_ended_at, reviews)?;
-    mutable.finished_at = Some(session_ended_at);
-    for (card_hash, performance) in mutable.cache.iter() {
-        mutable
-            .db
-            .update_card_performance(*card_hash, *performance)?;
+        .save_session(mutable.session_started_at, session_ended_at, reviews)
+    {
+        log::error!("{e}");
+        let body = page_template(retry_save(), None);
+        return (StatusCode::INTERNAL_SERVER_ERROR, Html(body.into_string())).into_response();
     }
-    Ok(())
+    mutable.finished_at = Some(session_ended_at);
+    Redirect::to("/").into_response()
 }
 
 #[cfg(test)]

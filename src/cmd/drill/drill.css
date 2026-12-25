@@ -1,3 +1,5 @@
+/* Modified in the Hashcards Scheduler fork for per-deck scheduling. */
+
 html,
 body,
 .root {
@@ -437,5 +439,39 @@ body,
             box-shadow: 0px 0px 48px 16px #111;
             border-color: #444;
         }
+    }
+}
+
+.grades .timing {
+    display: inline-flex;
+    flex-direction: column;
+    text-align: center;
+    cursor: pointer;
+    gap: 5px;
+    vertical-align: top;
+    font: 16px var(--font-ui);
+    font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 769px) {
+    .controls form:has(.timing) {
+        align-items: flex-start;
+    }
+}
+
+@media (max-width: 768px) {
+    .grades:has(.timing) {
+        margin-bottom: 6px;
+        gap: 4px;
+    }
+
+    .grades .timing {
+        gap: 0;
+    }
+}
+
+@media (max-width: 360px) {
+    .root .controls form .timing input {
+        padding-inline: 8px;
     }
 }

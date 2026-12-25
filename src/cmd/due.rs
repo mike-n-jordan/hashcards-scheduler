@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,9 +16,12 @@
 use std::collections::BTreeMap;
 
 use crate::collection::Collection;
+use crate::collection::CollectionOptions;
 use crate::error::ErrorReport;
 use crate::error::Fallible;
 use crate::types::date::Date;
+use crate::types::performance::Performance;
+use crate::types::timestamp::Timestamp;
 
 /// Parse a date argument: "today", "tomorrow", or "YYYY-MM-DD".
 pub fn parse_date_arg(s: &str) -> Fallible<Date> {
@@ -35,20 +39,24 @@ pub fn parse_date_arg(s: &str) -> Fallible<Date> {
 
 /// Compute the number of cards due by `date` in each deck, and the total.
 ///
-/// For today, this matches what `drill` would pull into a session: overdue,
-/// never-reviewed, and due-today cards. For any other date, it's an exact
-/// match on that date's due cards only.
-fn due_report(directory: Option<String>, date: Date) -> Fallible<(BTreeMap<String, usize>, usize)> {
-    let coll = Collection::new(directory)?;
-    let due_hashes = if date == Date::today() {
-        coll.db.all_due(date)?
-    } else {
-        coll.db.due_on(date)?
-    };
-    // Count due cards per deck.
+/// Today's report includes new and overdue cards, and waits for the exact
+/// time of a learning step. Other dates match the scheduled day only.
+fn due_report(
+    collection: CollectionOptions,
+    date: Date,
+) -> Fallible<(BTreeMap<String, usize>, usize)> {
+    let coll = Collection::new(collection)?;
+    let now = Timestamp::now();
+    let performances = coll.db.performances()?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for card in &coll.cards {
-        if due_hashes.contains(&card.hash()) {
+        let p = performances.for_card(card);
+        let due = if date == now.date() {
+            p.is_due(now)
+        } else {
+            matches!(p, Performance::Reviewed(p) if p.due_date == date)
+        };
+        if due {
             *counts.entry(card.deck_name().clone()).or_default() += 1;
         }
     }
@@ -57,8 +65,8 @@ fn due_report(directory: Option<String>, date: Date) -> Fallible<(BTreeMap<Strin
 }
 
 /// Print the number of cards due on `date` in each deck, and the total.
-pub fn print_due(directory: Option<String>, date: Date) -> Fallible<()> {
-    let (counts, total) = due_report(directory, date)?;
+pub fn print_due(collection: CollectionOptions, date: Date) -> Fallible<()> {
+    let (counts, total) = due_report(collection, date)?;
     // Print decks with non-zero due cards in alphabetical order.
     for (deck_name, count) in &counts {
         println!("{}: {}", deck_name, count);
@@ -73,22 +81,61 @@ mod tests {
 
     use super::*;
     use crate::helper::create_tmp_copy_of_test_directory;
-    use crate::types::performance::Performance;
     use crate::types::performance::ReviewedPerformance;
-    use crate::types::timestamp::Timestamp;
 
     #[test]
     fn test_print_due() -> Fallible<()> {
         let directory = create_tmp_copy_of_test_directory()?;
-        print_due(Some(directory), Date::today())?;
+        print_due(Some(directory).into(), Date::today())?;
         Ok(())
     }
 
-    /// Regression test: a never-reviewed card (due_date is `NULL`) and an
-    /// overdue card (due_date before `date`) must both count as due. Using
-    /// `due_on`'s exact-date match instead of `all_due`'s cumulative check
-    /// would report 0 for both, understating what a drill session would
-    /// actually pull in.
+    #[test]
+    fn existing_intervals_are_capped_by_deck_without_rewriting_history() -> Fallible<()> {
+        let dir = tempfile::tempdir()?;
+        let directory = Some(dir.path().display().to_string());
+        std::fs::write(dir.path().join("Daily.md"), "Q: cue\nA: action")?;
+        std::fs::write(dir.path().join("Other.md"), "Q: word\nA: meaning")?;
+        let coll = Collection::new(directory.clone())?;
+        let yesterday = Timestamp::new(Timestamp::now().into_inner() - chrono::Duration::days(1));
+        let previous = crate::types::performance::update_performance(
+            Performance::New,
+            crate::fsrs::Grade::Easy,
+            yesterday,
+        );
+        assert!(previous.interval_days > 1);
+        for card in &coll.cards {
+            coll.db.insert_card(card.hash(), yesterday)?;
+            coll.db
+                .update_card_performance(card.hash(), Performance::Reviewed(previous))?;
+        }
+        std::fs::write(
+            dir.path().join("Daily.md"),
+            "---\nmaximum_interval_days = 1\n---\nQ: cue\nA: action",
+        )?;
+        let (due, total) = due_report(directory.clone().into(), Date::today())?;
+        assert_eq!(total, 1);
+        assert_eq!(due.get("Daily"), Some(&1));
+        let (later, _) = due_report(directory.into(), previous.due_date)?;
+        assert_eq!(later, BTreeMap::from([("Other".to_owned(), 1)]));
+        for card in &coll.cards {
+            assert_eq!(
+                coll.db.get_card_performance(card.hash())?,
+                Performance::Reviewed(previous)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn due_includes_cards_before_the_first_drill() -> Fallible<()> {
+        let directory = create_tmp_copy_of_test_directory()?;
+        assert_eq!(due_report(Some(directory).into(), Date::today())?.1, 2);
+        Ok(())
+    }
+
+    /// A never-reviewed card (NULL due date) and an overdue card must both
+    /// count toward today's drill.
     #[test]
     fn test_due_report_counts_never_reviewed_and_overdue_cards() -> Fallible<()> {
         let directory = create_tmp_copy_of_test_directory()?;
@@ -119,11 +166,12 @@ mod tests {
                 interval_days: 1,
                 due_date: yesterday,
                 review_count: 1,
+                learning: Default::default(),
             }),
         )?;
         drop(coll);
 
-        let (_, total) = due_report(Some(directory), Date::today())?;
+        let (_, total) = due_report(Some(directory).into(), Date::today())?;
         assert_eq!(total, 2);
         Ok(())
     }
@@ -160,13 +208,14 @@ mod tests {
                 interval_days: 1,
                 due_date: yesterday,
                 review_count: 1,
+                learning: Default::default(),
             }),
         )?;
         drop(coll);
 
         // Neither the never-reviewed nor the overdue card is due "tomorrow",
         // so querying that date should report 0.
-        let (_, total) = due_report(Some(directory), Date::tomorrow())?;
+        let (_, total) = due_report(Some(directory).into(), Date::tomorrow())?;
         assert_eq!(total, 0);
         Ok(())
     }

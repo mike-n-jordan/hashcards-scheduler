@@ -1,9 +1,100 @@
-# hashcards
+# Hashcards Scheduler
 
-[![Test](https://github.com/eudoxia0/hashcards/actions/workflows/test.yaml/badge.svg)](https://github.com/eudoxia0/hashcards/actions/workflows/test.yaml)
-[![Release](https://github.com/eudoxia0/hashcards/actions/workflows/release.yaml/badge.svg?branch=master)](https://github.com/eudoxia0/hashcards/actions/workflows/release.yaml)
-[![codecov](https://codecov.io/gh/eudoxia0/hashcards/branch/master/graph/badge.svg?token=GDV3CYZMHQ)](https://codecov.io/gh/eudoxia0/hashcards)
-[![dependency status](https://deps.rs/repo/github/eudoxia0/hashcards/status.svg)](https://deps.rs/repo/github/eudoxia0/hashcards)
+This fork of [Hashcards 0.5.0](https://github.com/eudoxia0/hashcards) adds
+[per-deck scheduling](#deck-scheduling). Give a deck of cues and actions a
+short initial learning sequence and a daily review while the rest of the
+collection follows normal FSRS scheduling.
+
+## Quick start
+
+With [Cargo][cargo] installed, try the preset on the two cue–action pairs in
+[the example deck](example/Habits.md).
+
+```sh
+git clone https://github.com/mike-n-jordan/hashcards-scheduler.git
+cd hashcards-scheduler
+cargo build --release --locked
+./target/release/hashcards due example --habit-deck Habits
+./target/release/hashcards drill example --habit-deck Habits --from-deck Habits --answer-controls binary
+```
+
+For your own cards, replace `example` with your collection directory and
+`Habits` with the deck name. Back up the collection's `hashcards.db` first.
+
+* `--habit-deck Habits` applies the daily preset to one deck for this command.
+  Use the flag each time you run `drill`, `due`, `browse`, `check` or `export`,
+  or save the settings in the deck header below.
+* `--from-deck Habits` restricts the session to that deck. Omit this option to
+  include your other decks with their usual schedules.
+* `--answer-controls binary` gives you **Forgot** and **Good**. Omit it for
+  all four buttons. This choice applies to the whole session.
+
+## Deck scheduling
+
+To keep the preset in Markdown, put this TOML block at the very top of the
+deck file. If it already has a header, add the settings to that block.
+
+```toml
+---
+name = "Habits"
+maximum_interval_days = 1
+learning_steps_minutes = [1, 5, 10, 40, 120, 360, 1440]
+graduating_interval_days = 1
+easy_interval_days = 1
+interval_modifier = 0.9
+---
+```
+
+The preset follows [Alexey Guzey’s habit exercise](https://guzey.com/things/software/anki/#implementation).
+Guzey suggests a modifier below 100%. This fork uses 90% and enforces the cap
+directly. The header works without the CLI preset.
+
+### How to grade
+
+The buttons preview when the card will come back. The first grade follows
+[Anki’s learning step convention](https://docs.ankiweb.net/manual/deck-options#learning-steps).
+
+| Grade | First review with the preset | Later reviews |
+| --- | --- | --- |
+| Forgot | 1 minute | Start over at one minute, including after graduation |
+| Hard | 3 minutes | Repeat the current step, averaging the first two delays on step one |
+| Good | 5 minutes | Advance to 10, 40, 120, 360 and 1,440 minutes, then graduate |
+| Easy | Next day | Skip remaining steps and graduate |
+
+After graduation, any successful grade schedules the next local calendar day
+with this preset. A timed step waits for the full delay on the local clock,
+including across midnight. There is no early review window.
+
+Finish a round or press **End** to save. **Continue learning** starts another
+round when a timer expires. You can also shut down the server and run the same
+command later. Each round respects deck selection, limits and sibling burial.
+`due` counts what is ready now, including new and overdue cards. Pass
+`tomorrow` or a future date to count cards scheduled for that day.
+
+### Custom schedules
+
+Each field is optional. For daily reviews without timed steps, set only
+`maximum_interval_days = 1`. Switch it to `7` for a weekly ceiling. Existing
+reviews can become due sooner when you lower the cap. Raising it leaves
+already scheduled reviews in place.
+
+* Day settings accept whole numbers from 1 to 65,535. The default FSRS
+  ceiling is 256 days. The maximum also limits learning delays.
+* Learning steps are positive whole minutes. An omitted or empty list keeps
+  Hashcards’ immediate repeat behavior for Forgot and Hard. With just one
+  step, Good graduates immediately and Hard adds half the delay, rounded
+  up to a minute and limited to one additional day.
+* The graduating and easy intervals set the first day-based delay on Good
+  and Easy respectively. When absent, the fork uses FSRS. A positive
+  `interval_modifier` multiplies the raw FSRS delay before rounding and
+  clamping. Fixed intervals and minute steps do not use that multiplier.
+* A schedule in one file applies to every file with the same deck name.
+  Conflicting definitions and identical cards with different schedules
+  produce an error. Deck names are case-sensitive.
+* Settings do not affect card hashes. Existing cards start learning at
+  their next review with steps enabled, retaining FSRS state and history.
+
+## Hashcards
 
 ![Screenshot of the app, showing a front/back flashcard.](.github/screenshots/screenshot.webp)
 
@@ -40,36 +131,22 @@ A: ~100 trillion
 C: In the nervous system, [chemical] communication happens [between] neurons.
 ```
 
-For a larger example, see [my personal flashcards repo][fc].
+For a larger example, see the [upstream author’s flashcards][fc].
 
 ## Installation
 
-You can download a binary from the the [releases](https://github.com/eudoxia0/hashcards/releases) page.
+The quick start runs this fork directly. To keep it alongside a stock install
+on macOS or Linux, run these commands from the checkout after building.
 
-If you have [cargo] installed, you can run:
-
-```
-$ cargo install hashcards
-```
-
-On Arch Linux, you can install it from [AUR](https://aur.archlinux.org/packages/hashcards-bin).
-
-## Building
-
-You need [cargo] installed. You can get it through [rustup]. Then:
-
-```
-$ git clone https://github.com/eudoxia0/hashcards.git
-$ cd hashcards
-$ make
-$ sudo make install
+```sh
+mkdir -p "$HOME/.cargo/bin"
+install -m 755 target/release/hashcards "$HOME/.cargo/bin/hashcards-scheduler"
+hashcards-scheduler --version
 ```
 
-To drill flashcards in a directory, run:
-
-```
-$ hashcards drill $DIRNAME
-```
+Use `hashcards-scheduler` for the `hashcards` commands in the upstream tutorial
+below. The upstream releases and crates.io package do not include this fork’s
+scheduling features.
 
 ## Tutorial
 
@@ -407,6 +484,18 @@ hashcards stores card performance data and the review history in an SQLite3
 database. The file is called `hashcards.db` and is found in the root of the card
 directory (i.e., the path you pass to the `drill` command).
 
+The first saved learning review adds a [learning_reviews](src/learning.sql)
+table keyed by review ID and a lookup index. The three original tables keep
+their schema. A timed review records a zero-based step index and an exact
+local `due_at`. A row with both fields null marks graduation. JSON exports
+show a one-based `learningStep` and `dueAt` on timed reviews. The current
+performance reflects the active cap while past reviews keep their recorded
+dates and raw FSRS intervals.
+
+Stock Hashcards can still read the database. It ignores step timing and
+custom schedules, so use this fork for ongoing reviews. As with any change
+of scheduler, keep a backup of `hashcards.db` before your first session.
+
 The `cards` table has the following schema:
 
 | Column             | Type               | Description                                                                                                                         |
@@ -417,7 +506,7 @@ The `cards` table has the following schema:
 | `stability`        | `real`             | The card's stability. `null` if the card is new.                                                                                    |
 | `difficulty`       | `real`             | The card's difficulty. `null` if the card is new.                                                                                   |
 | `interval_raw`     | `real`             | The FSRS-calculated interval, before rounding and clamping. A real number of days until the next review. `null` if the card is new. |
-| `interval_days`    | `real`             | The interval as an integer number of days, after rounding and clamping. `null` if the card is new.                                  |
+| `interval_days`    | `integer`          | Calendar days until the scheduled review. Zero for a same-day step. `null` if the card is new.                                        |
 | `due_date`         | `text`             | The date when the card is next due, in `YYYY-MM-DD` format. `null` if the card is new.                                              |
 | `review_count`     | `integer not null` | The number of times the card has been reviewed.                                                                                     |
 
@@ -440,8 +529,8 @@ The `reviews` table has the following schema:
 | `grade`         | `text not null`       | One of `forgot`, `hard`, `good`, or `easy`.                                                                                        |
 | `stability`     | `real not null`       | The card's stability after this review.                                                                                            |
 | `difficulty`    | `real not null`       | The card's difficulty after this review.                                                                                           |
-| `interval_raw`  | `real`                | The FSRS-calculated interval, before rounding and clamping. A real number of days until the next review `null` if the card is new. |
-| `interval_days` | `real`                | The interval as an integer number of days, after rounding and clamping. `null` if the card is new.                                 |
+| `interval_raw`  | `real not null`       | The FSRS interval, in days, before any scheduling adjustments.                                                                       |
+| `interval_days` | `integer not null`    | Calendar days until the scheduled review. Zero for a same-day step.                                                                 |
 | `due_date`      | `text not null`       | The date, in the user's local time, when the card is next due, in `YYYY-MM-DD` format.                                             |
 
 Note: "timestamp format" is `YYYY-MM-DDTHH:MM:SS.MMM`, e.g. `2025-10-04T17:09:51.517`.

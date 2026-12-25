@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,14 +22,19 @@ use maud::html;
 use crate::cmd::drill::heatmap::render_heatmap;
 use crate::cmd::drill::retention::retention_rate;
 use crate::cmd::drill::server::AnswerControls;
+use crate::cmd::drill::server::next_step;
 use crate::cmd::drill::state::MutableState;
 use crate::cmd::drill::state::ServerState;
 use crate::cmd::drill::template::page_template;
 use crate::error::Fallible;
+use crate::fsrs::Grade;
 use crate::markdown::MarkdownRenderConfig;
 use crate::media::resolve::MediaResolverBuilder;
 use crate::types::card::Card;
 use crate::types::card::CardType;
+use crate::types::performance::Performance;
+use crate::types::schedule::Schedule;
+use crate::types::timestamp::Timestamp;
 
 pub async fn get_handler(State(state): State<ServerState>) -> (StatusCode, Html<String>) {
     let html = match inner(state).await {
@@ -58,12 +64,15 @@ async fn inner(state: ServerState) -> Fallible<Markup> {
 }
 
 fn render_session_page(state: &ServerState, mutable: &MutableState) -> Fallible<Markup> {
+    let Some(card) = mutable.cards.first() else {
+        // A failed save can leave the queue empty with reviews still in memory.
+        return Ok(retry_save());
+    };
     let undo_disabled = mutable.reviews.is_empty();
-    let total_cards = state.total_cards;
-    let cards_done = state.total_cards - mutable.cards.len();
+    let total_cards = mutable.total_cards;
+    let cards_done = mutable.total_cards - mutable.cards.len();
     let percent_done = (cards_done * 100).checked_div(total_cards).unwrap_or(100);
     let progress_bar_style = format!("width: {}%;", percent_done);
-    let card = mutable.cards[0].clone();
     log::info!("card={} reveal={}", card.hash(), mutable.reveal);
     let coll_path = state.directory.clone();
     let deck_path = card.relative_file_path(&coll_path)?;
@@ -72,23 +81,16 @@ fn render_session_page(state: &ServerState, mutable: &MutableState) -> Fallible<
             .with_collection_path(coll_path)?
             .with_deck_path(deck_path)?
             .build()?,
-        resource_hostname: state.resource_hostname.clone(),
-        port: state.port,
+        resource_hostname: state.config.resource_hostname.clone(),
+        port: state.config.port,
     };
-    let card_content = render_card(&card, mutable.reveal, &config)?;
+    let card_content = render_card(card, mutable.reveal, &config)?;
     let card_controls = if mutable.reveal {
-        let grades = match state.answer_controls {
-            AnswerControls::Binary => html! {
-                input id="forgot" type="submit" name="action" value="Forgot" title="Mark card as forgotten.";
-                input id="good" type="submit" name="action" value="Good" title="Mark card as remembered.";
-            },
-            AnswerControls::Full => html! {
-                input id="forgot" type="submit" name="action" value="Forgot" title="Mark card as forgotten. Shortcut: 1.";
-                input id="hard" type="submit" name="action" value="Hard" title="Mark card as difficult. Shortcut: 2.";
-                input id="good" type="submit" name="action" value="Good" title="Mark card as remembered well. Shortcut: 3.";
-                input id="easy" type="submit" name="action" value="Easy" title="Mark card as very easy. Shortcut: 4.";
-            },
-        };
+        let grades = grade_buttons(
+            &card.schedule,
+            mutable.cache.get(card.hash())?,
+            state.config.answer_controls,
+        );
         html! {
             form action="/" method="post" {
                 (undo_button(undo_disabled))
@@ -134,6 +136,64 @@ fn render_session_page(state: &ServerState, mutable: &MutableState) -> Fallible<
         }
     };
     Ok(html)
+}
+
+pub(super) fn retry_save() -> Markup {
+    html! {
+        div.error {
+            h1 { "Could not save this session" }
+            p { "Your grades are still in memory. Keep the server running, check the terminal for details and try again." }
+            form action="/" method="post" {
+                button type="submit" name="action" value="End" { "Retry save" }
+            }
+        }
+    }
+}
+
+fn grade_buttons(schedule: &Schedule, before: Performance, controls: AnswerControls) -> Markup {
+    let now = Timestamp::now();
+    let button = |grade: Grade, label: &str, title: &str| {
+        let id = grade.as_str();
+        if *schedule == Schedule::default() {
+            return html! {
+                input id=(id) type="submit" name="action" value=(label) title=(title);
+            };
+        }
+        let delay = if schedule.repeat_immediately(grade) {
+            "Again soon".to_owned()
+        } else {
+            let after = schedule.review(before, grade, now);
+            match after.learning.due_at() {
+                Some(at) => {
+                    let minutes = (at.into_inner() - now.into_inner()).num_minutes();
+                    if minutes % 60 == 0 {
+                        format!("{} hr", minutes / 60)
+                    } else {
+                        format!("{minutes} min")
+                    }
+                }
+                None if after.interval_days == 1 => "1 day".to_owned(),
+                None => format!("{} days", after.interval_days),
+            }
+        };
+        html! {
+            label.timing {
+                input id=(id) type="submit" name="action" value=(label) title=(title)
+                    aria-label=(format!("{label}, {delay}"));
+                small aria-hidden="true" { (delay) }
+            }
+        }
+    };
+    html! {
+        (button(Grade::Forgot, "Forgot", "Mark card as forgotten. Shortcut: 1."))
+        @if controls == AnswerControls::Full {
+            (button(Grade::Hard, "Hard", "Mark card as difficult. Shortcut: 2."))
+        }
+        (button(Grade::Good, "Good", "Mark card as remembered. Shortcut: 3."))
+        @if controls == AnswerControls::Full {
+            (button(Grade::Easy, "Easy", "Mark card as very easy. Shortcut: 4."))
+        }
+    }
 }
 
 fn render_card(card: &Card, reveal: bool, config: &MarkdownRenderConfig) -> Fallible<Markup> {
@@ -183,9 +243,9 @@ fn render_card(card: &Card, reveal: bool, config: &MarkdownRenderConfig) -> Fall
 const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 fn render_completion_page(state: &ServerState, mutable: &MutableState) -> Fallible<Markup> {
-    let total_cards = state.total_cards;
-    let cards_reviewed = state.total_cards - mutable.cards.len();
-    let start = state.session_started_at.into_inner();
+    let total_cards = mutable.total_cards;
+    let cards_reviewed = mutable.total_cards - mutable.cards.len();
+    let start = mutable.session_started_at.into_inner();
     let end = mutable.finished_at.unwrap().into_inner();
     let duration_s = (end - start).num_seconds();
     let pace: f64 = if cards_reviewed == 0 {
@@ -197,7 +257,12 @@ fn render_completion_page(state: &ServerState, mutable: &MutableState) -> Fallib
     let retention_rate = format!("{:.2}%", retention_rate(&mutable.reviews));
     let start_ts = start.format(TS_FORMAT).to_string();
     let end_ts = end.format(TS_FORMAT).to_string();
-    let heatmap = render_heatmap(&mutable.db, state.session_started_at.date())?;
+    let heatmap = render_heatmap(&mutable.db, mutable.session_started_at.date())?;
+    let next = if state.learning_cards.is_empty() {
+        None
+    } else {
+        next_step(&state.learning_cards, &mutable.db.performances()?)
+    };
     let html = html! {
         div.finished {
             h1 {
@@ -206,9 +271,22 @@ fn render_completion_page(state: &ServerState, mutable: &MutableState) -> Fallib
             div.summary {
                 "Reviewed "
                 (cards_reviewed)
-                " cards in "
+                (if cards_reviewed == 1 { " card in " } else { " cards in " })
                 (duration_s)
-                " seconds."
+                (if duration_s == 1 { " second." } else { " seconds." })
+            }
+            @if let Some(at) = next {
+                @let wait = (at.into_inner() - Timestamp::now().into_inner()).num_milliseconds().max(0);
+                form.learning-next action="/" method="post" {
+                    div {
+                        strong id="learning-status" aria-live="polite" {
+                            @if wait == 0 { "Learning cards are ready" }
+                            @else { "Next learning step" }
+                        }
+                        time datetime=(at) { (at.into_inner().format(TS_FORMAT)) }
+                    }
+                    button type="submit" name="action" value="Continue" data-wait-ms=(wait) { "Continue learning" }
+                }
             }
             h2 {
                 "Session Stats"

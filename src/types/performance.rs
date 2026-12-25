@@ -1,4 +1,5 @@
 // Copyright 2025–2026 Fernando Borretti
+// Modified in the Hashcards Scheduler fork for per-deck scheduling.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,6 +28,7 @@ use crate::fsrs::new_difficulty;
 use crate::fsrs::new_stability;
 use crate::fsrs::retrievability;
 use crate::types::date::Date;
+use crate::types::schedule::Learning;
 use crate::types::timestamp::Timestamp;
 
 /// The desired recall probability.
@@ -36,7 +38,7 @@ const TARGET_RECALL: f64 = 0.9;
 const MIN_INTERVAL: f64 = 1.0;
 
 /// The maximum review interval in days.
-const MAX_INTERVAL: f64 = 256.0;
+pub const MAX_INTERVAL: u16 = 256;
 
 /// Represents performance information for a card.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +53,23 @@ impl Performance {
     pub fn is_new(&self) -> bool {
         matches!(self, Performance::New)
     }
+
+    pub fn learning_due(self) -> Option<Timestamp> {
+        match self {
+            Self::New => None,
+            Self::Reviewed(p) => p.learning.due_at(),
+        }
+    }
+
+    pub fn is_due(self, now: Timestamp) -> bool {
+        match self {
+            Self::New => true,
+            Self::Reviewed(p) => match p.learning.due_at() {
+                Some(at) => at <= now,
+                None => p.due_date <= now.date(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,15 +80,17 @@ pub struct ReviewedPerformance {
     pub stability: Stability,
     /// The card's difficulty (an FSRS parameter).
     pub difficulty: Difficulty,
-    /// The FSRS-calculated interval in hours until the next review. This is
+    /// The FSRS-calculated interval in days until the next review. This is
     /// the raw interval, before any rounding and clamping.
     pub interval_raw: Interval,
-    /// The FSRS interval as an integer number of days.
+    /// Calendar days until the next review.
     pub interval_days: i64,
     /// The card's next due date.
     pub due_date: Date,
     /// The number of times the card has been reviewed.
     pub review_count: usize,
+    /// A learning step can have a more precise due time than the date.
+    pub learning: Learning,
 }
 
 pub fn update_performance(
@@ -99,9 +120,10 @@ pub fn update_performance(
     // Forgotten cards remain due on the review date.
     let interval_days: i64 = match grade {
         Grade::Forgot => 0,
-        Grade::Hard | Grade::Good | Grade::Easy => {
-            interval_raw.round().clamp(MIN_INTERVAL, MAX_INTERVAL) as i64
-        }
+        Grade::Hard | Grade::Good | Grade::Easy => interval_raw
+            .round()
+            .clamp(MIN_INTERVAL, f64::from(MAX_INTERVAL))
+            as i64,
     };
     let interval_duration: Duration = Duration::days(interval_days);
     let due_date: Date = Date::new(today + interval_duration);
@@ -113,6 +135,7 @@ pub fn update_performance(
         interval_days,
         due_date,
         review_count: review_count + 1,
+        learning: Learning::Unscheduled,
     }
 }
 
@@ -144,6 +167,7 @@ mod tests {
             interval_days,
             due_date: _,
             review_count,
+            ..
         } = result;
         assert_eq!(last_reviewed_at, reviewed_at);
         assert!(approx_eq(stability, 3.17));
@@ -167,6 +191,7 @@ mod tests {
             interval_days: 3,
             due_date: Date::new(today.into_inner() + duration),
             review_count: 1,
+            learning: Default::default(),
         };
         let reviewed_at = now;
         let result = update_performance(
@@ -182,6 +207,7 @@ mod tests {
             interval_days,
             due_date: _,
             review_count,
+            ..
         } = result;
         assert_eq!(last_reviewed_at, reviewed_at);
         assert!(approx_eq(stability, 25.80));
@@ -219,6 +245,7 @@ mod tests {
             interval_days: 3,
             due_date: Date::new(today.into_inner() + duration),
             review_count: 1,
+            learning: Default::default(),
         };
         let result = update_performance(Performance::Reviewed(initial_perf), Grade::Forgot, now);
         assert_eq!(result.interval_days, 0);
